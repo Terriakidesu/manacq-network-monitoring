@@ -1,15 +1,53 @@
-# Elysia with Bun runtime
+# Manacq Network Monitoring
 
-## Getting Started
-To get started with this template, simply paste this command into your terminal:
-```bash
-bun create elysia ./elysia-example
+A new, independent network monitoring application built with Bun, Elysia, PostgreSQL, React and Vite. It is a scoped rebuild; it does not read or modify the legacy application's files or database.
+
+## Development prerequisites
+
+- Bun 1.4.x
+- PostgreSQL 16 or newer
+- Windows, macOS or Linux
+
+Install dependencies with `bun install`, then create a dedicated development database. Copy `.env.example` to `.env` and set `DATABASE_URL` to that new database. Do not point development at the legacy or production database.
+
+Schema changes are explicit:
+
+```sh
+bun run db:migrate
 ```
 
-## Development
-To start the development server run:
-```bash
-bun run dev
+Migrations are never run automatically by the API or worker. To create the first administrator, provide `MONITORING_ADMIN_PASSWORD` through a local secret manager or process environment, then run:
+
+```sh
+bun run bootstrap:admin -- admin
 ```
 
-Open http://localhost:3000/ with your browser to see the result.
+Bootstrap is one-time, requires an Argon2id password of at least 12 characters, and refuses to run after any account exists. Never pass a real password as a command-line argument or commit `.env`.
+
+## Run the services
+
+Use separate terminals:
+
+```sh
+bun run dev:api
+bun run dev:web
+bun run dev:worker
+```
+
+The API listens on `127.0.0.1:3001`; Vite listens on `127.0.0.1:5173` and proxies API and readiness requests. The worker is a separate process. Configure `PROBE_ALLOWED_HOSTS` and `PROBE_ALLOWED_PORTS` for explicitly approved test fixtures; production must set an explicit allowlist. SNMPv2c credentials are supplied to the worker using `SNMP_COMMUNITY`, not stored in check definitions.
+
+`/healthz` reports API liveness. `/readyz` checks database readiness. The API may start without a database so liveness remains observable, but application data operations require PostgreSQL.
+
+## Validation
+
+```sh
+bun run typecheck
+bun run test
+bun run build
+```
+
+Probe tests use local TCP, HTTP, DNS and SNMP fixtures. The database migration is isolated and explicit. Real integration tests should use a disposable database with a name ending in `_test`; never run them against a production or pilot database.
+
+## Current migration slice
+
+The current implementation establishes identity sessions, campus/device inventory, TCP/HTTP/DNS/SNMPv2c checks, observations, a leased worker queue, initial incident thresholds, overview/diagnostics pages, and device/check flows. Problem reports, full incident workflows, analytics/exports, legacy import, production service packaging, backups and cutover remain planned work; their pages are not represented with fake records or readings.

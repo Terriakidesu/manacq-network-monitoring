@@ -1,0 +1,5 @@
+{
+  "name": "@manacq/worker",
+  "private": true,
+  "type": "module"
+}
