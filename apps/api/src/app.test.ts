@@ -12,6 +12,14 @@ import type {
   NewCheck,
   NewDevice,
   Overview,
+  AddProblemReportMessageResult,
+  ProblemReportFilters,
+  ProblemReportIncidentLink,
+  ProblemReportMessage,
+  ProblemReportMutationResult,
+  ProblemReportOptions,
+  ProblemReportState,
+  ProblemReportSummary,
   RunSummary,
   SafeUser,
   StoredSession,
@@ -36,6 +44,8 @@ class FakeRepository implements AppRepository {
   devices: DeviceSummary[] = [];
   incidents: IncidentSummary[] = [];
   events: IncidentEvent[] = [];
+  reports: ProblemReportSummary[] = [];
+  reportMessages: ProblemReportMessage[] = [];
 
   async ready() {
     return true;
@@ -219,6 +229,241 @@ class FakeRepository implements AppRepository {
       createdAt: new Date().toISOString(),
     });
     return { kind: "updated", incident };
+  }
+
+  async problemReportOptions(isStaff: boolean): Promise<ProblemReportOptions> {
+    const categories = [
+      { key: "connectivity", label: "Connectivity", defaultPriority: "high" },
+      { key: "coverage", label: "Coverage", defaultPriority: "normal" },
+      { key: "speed", label: "Speed", defaultPriority: "normal" },
+      { key: "access", label: "Access and login", defaultPriority: "high" },
+      { key: "device", label: "Device", defaultPriority: "low" },
+      { key: "other", label: "Other", defaultPriority: "normal" },
+    ];
+    return {
+      categories,
+      priorities: [
+        { key: "urgent", label: "Urgent", responseMinutes: 30, resolutionHours: 4 },
+        { key: "high", label: "High", responseMinutes: 60, resolutionHours: 8 },
+        { key: "normal", label: "Normal", responseMinutes: 240, resolutionHours: 24 },
+        { key: "low", label: "Low", responseMinutes: 480, resolutionHours: 48 },
+      ],
+      campuses: this.campuses.map(({ id, name }) => ({ id, name })),
+      devices: this.devices.map(({ id, campusId, campusName, name }) => ({
+        id,
+        campusId,
+        campusName,
+        name,
+      })),
+      staff: isStaff
+        ? [...this.users.values()]
+            .filter((user) => user.role !== "reporter")
+            .map(({ id, username, role }) => ({ id, username, role }))
+        : [],
+    };
+  }
+
+  async listProblemReports(
+    reporterId: string | null,
+    filters: ProblemReportFilters,
+  ): Promise<ProblemReportSummary[]> {
+    return this.reports.filter((report) => {
+      if (reporterId && report.reporterId !== reporterId) return false;
+      if (filters.state === "active" && report.state === "resolved") return false;
+      if (filters.state === "resolved" && report.state !== "resolved") return false;
+      if (filters.state === "overdue" && report.slaState !== "overdue") return false;
+      if (
+        filters.state &&
+        filters.state !== "active" &&
+        filters.state !== "overdue" &&
+        filters.state !== "resolved" &&
+        report.state !== filters.state
+      ) return false;
+      if (filters.priorityKey && report.priorityKey !== filters.priorityKey) return false;
+      if (filters.assignment === "unassigned" && report.assignedTo) return false;
+      if (filters.assignment === "mine" && report.assignedTo !== filters.assigneeId) return false;
+      return !filters.query ||
+        `${report.reference} ${report.subject} ${report.reporterUsername} ${report.campusName} ${report.deviceName ?? ""}`
+          .toLowerCase()
+          .includes(filters.query.toLowerCase());
+    });
+  }
+
+  async getProblemReport(reportId: string, reporterId: string | null) {
+    return this.reports.find((report) =>
+      report.id === reportId && (!reporterId || report.reporterId === reporterId),
+    ) ?? null;
+  }
+
+  async problemReportIncidents(_reportId: string): Promise<ProblemReportIncidentLink[]> {
+    return [];
+  }
+
+  async problemReportMessages(reportId: string, includeInternal: boolean) {
+    return this.reportMessages.filter((message) =>
+      message.reportId === reportId && (includeInternal || !message.internal),
+    );
+  }
+
+  async createProblemReport(input: {
+    reporterId: string;
+    subject: string;
+    description: string;
+    categoryKey: string;
+    campusId: string;
+    deviceId: string | null;
+    startedAt: Date | null;
+  }) {
+    const campus = this.campuses.find(({ id }) => id === input.campusId);
+    if (!campus) return { kind: "invalid_campus" as const };
+    const device = input.deviceId
+      ? this.devices.find(({ id, campusId }) => id === input.deviceId && campusId === input.campusId)
+      : null;
+    if (input.deviceId && !device) return { kind: "invalid_device" as const };
+    const categories = await this.problemReportOptions(false);
+    const category = categories.categories.find(({ key }) => key === input.categoryKey);
+    if (!category) return { kind: "invalid_category" as const };
+    const priority = categories.priorities.find(({ key }) => key === category.defaultPriority)!;
+    const now = new Date();
+    const username = [...this.users.values()].find(({ id }) => id === input.reporterId)?.username ?? input.reporterId;
+    const report: ProblemReportSummary = {
+      id: crypto.randomUUID(),
+      reference: `PR-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+      reporterId: input.reporterId,
+      reporterUsername: username,
+      subject: input.subject,
+      description: input.description,
+      categoryKey: category.key,
+      categoryLabel: category.label,
+      campusId: campus.id,
+      campusName: campus.name,
+      deviceId: device?.id ?? null,
+      deviceName: device?.name ?? null,
+      state: "open",
+      priorityKey: priority.key,
+      priorityLabel: priority.label,
+      assignedTo: null,
+      assignedToUsername: null,
+      startedAt: input.startedAt?.toISOString() ?? null,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      resolvedAt: null,
+      firstResponseAt: null,
+      responseDueAt: new Date(now.getTime() + priority.responseMinutes * 60_000).toISOString(),
+      resolutionDueAt: new Date(now.getTime() + priority.resolutionHours * 3_600_000).toISOString(),
+      responseSla: "due",
+      resolutionSla: "due",
+      slaState: "on_track",
+    };
+    this.reports.push(report);
+    return { kind: "created" as const, report };
+  }
+
+  async addProblemReportMessage(
+    reportId: string,
+    authorId: string,
+    reporterId: string | null,
+    body: string,
+    internal: boolean,
+  ): Promise<AddProblemReportMessageResult> {
+    const report = await this.getProblemReport(reportId, null);
+    if (!report) return { kind: "not_found" };
+    if (reporterId && report.reporterId !== reporterId) return { kind: "forbidden" };
+    if (report.state === "resolved") return { kind: "resolved" };
+    const author = [...this.users.values()].find(({ id }) => id === authorId);
+    this.reportMessages.push({
+      id: crypto.randomUUID(),
+      reportId,
+      authorId,
+      authorUsername: author?.username ?? authorId,
+      body,
+      internal: reporterId === null && internal,
+      createdAt: new Date().toISOString(),
+    });
+    report.updatedAt = new Date().toISOString();
+    if (reporterId === null && !internal) {
+      report.firstResponseAt ??= report.updatedAt;
+      report.responseSla = "met";
+      report.slaState = "on_track";
+    }
+    return { kind: "created" };
+  }
+
+  async updateProblemReportState(
+    reportId: string,
+    _actorId: string,
+    state: ProblemReportState,
+  ): Promise<ProblemReportMutationResult> {
+    const report = await this.getProblemReport(reportId, null);
+    if (!report) return { kind: "not_found" };
+    const transitions: Record<ProblemReportState, ProblemReportState[]> = {
+      open: ["assigned", "in_progress", "waiting_reporter", "awaiting_verification", "resolved"],
+      assigned: ["in_progress", "waiting_reporter", "awaiting_verification", "resolved"],
+      in_progress: ["waiting_reporter", "awaiting_verification", "resolved"],
+      waiting_reporter: ["in_progress", "awaiting_verification", "resolved"],
+      awaiting_verification: ["in_progress", "resolved"],
+      resolved: ["open"],
+    };
+    if (state === "assigned" && !report.assignedTo) {
+      return { kind: "conflict", reason: "missing_assignee" };
+    }
+    if (report.state !== state && !transitions[report.state].includes(state)) {
+      return { kind: "conflict", reason: "invalid_transition" };
+    }
+    report.state = state;
+    report.resolvedAt = state === "resolved" ? new Date().toISOString() : null;
+    report.updatedAt = new Date().toISOString();
+    return { kind: "updated", report };
+  }
+
+  async updateProblemReportPriority(
+    reportId: string,
+    _actorId: string,
+    priorityKey: string,
+  ): Promise<ProblemReportMutationResult> {
+    const report = await this.getProblemReport(reportId, null);
+    if (!report) return { kind: "not_found" };
+    const options = await this.problemReportOptions(true);
+    const priority = options.priorities.find(({ key }) => key === priorityKey);
+    if (!priority) return { kind: "invalid_priority" };
+    report.priorityKey = priority.key;
+    report.priorityLabel = priority.label;
+    report.responseDueAt = new Date(
+      Date.parse(report.createdAt) + priority.responseMinutes * 60_000,
+    ).toISOString();
+    report.resolutionDueAt = new Date(
+      Date.parse(report.createdAt) + priority.resolutionHours * 3_600_000,
+    ).toISOString();
+    return { kind: "updated", report };
+  }
+
+  async assignProblemReport(
+    reportId: string,
+    _actorId: string,
+    assignedTo: string | null,
+  ): Promise<ProblemReportMutationResult> {
+    const report = await this.getProblemReport(reportId, null);
+    if (!report) return { kind: "not_found" };
+    const assignee = assignedTo
+      ? [...this.users.values()].find(({ id, role }) =>
+          id === assignedTo && role !== "reporter",
+        )
+      : null;
+    if (assignedTo && !assignee) return { kind: "invalid_assignee" };
+    report.assignedTo = assignedTo;
+    report.assignedToUsername = assignee?.username ?? null;
+    if (assignedTo && report.state === "open") report.state = "assigned";
+    else if (!assignedTo && report.state === "assigned") report.state = "open";
+    return { kind: "updated", report };
+  }
+
+  async linkProblemReportIncident(
+    reportId: string,
+    _actorId: string,
+    _incidentId: string,
+  ): Promise<ProblemReportMutationResult> {
+    const report = await this.getProblemReport(reportId, null);
+    return report ? { kind: "updated", report } : { kind: "not_found" };
   }
 }
 
@@ -461,5 +706,188 @@ describe("versioned API security and health", () => {
       headers: reporterHeaders,
     });
     expect(reporterAction.status).toBe(403);
+  });
+
+  test("problem reports are scoped to their reporter and hide internal staff notes", async () => {
+    startApp();
+    const anonymousOptions = await request("/api/v1/problem-reports/options");
+    expect(anonymousOptions.status).toBe(401);
+    const campus = {
+      id: crypto.randomUUID(),
+      name: "North Campus",
+      slug: "north",
+      timezone: "UTC",
+    };
+    repository.campuses.push(campus);
+    repository.users.set("other-student", {
+      id: crypto.randomUUID(),
+      username: "other-student",
+      role: "reporter",
+      passwordHash,
+    });
+
+    const reporter = await signIn("student");
+    const reporterHeaders = {
+      cookie: `monitor_session=${reporter.sessionCookie}; monitor_csrf=${reporter.csrfCookie}`,
+      "x-csrf-token": reporter.csrfCookie,
+    };
+    const options = await request("/api/v1/problem-reports/options", {
+      headers: reporterHeaders,
+    });
+    expect(options.status).toBe(200);
+    expect(await options.json()).toMatchObject({ staff: [] });
+
+    const created = await request("/api/v1/problem-reports", {
+      method: "POST",
+      headers: reporterHeaders,
+      body: JSON.stringify({
+        subject: "Wi-Fi connection drops",
+        description: "My connection disconnects repeatedly in the library.",
+        categoryKey: "connectivity",
+        campusId: campus.id,
+      }),
+    });
+    expect(created.status).toBe(201);
+    const { report } = await created.json() as { report: ProblemReportSummary };
+    expect(report).toMatchObject({
+      reporterId: repository.users.get("student")!.id,
+      subject: "Wi-Fi connection drops",
+      categoryKey: "connectivity",
+      priorityKey: "high",
+      state: "open",
+    });
+    expect(Date.parse(report.responseDueAt) - Date.parse(report.createdAt)).toBe(60 * 60_000);
+
+    const other = await signIn("other-student");
+    const otherHeaders = {
+      cookie: `monitor_session=${other.sessionCookie}; monitor_csrf=${other.csrfCookie}`,
+      "x-csrf-token": other.csrfCookie,
+    };
+    const otherList = await request("/api/v1/problem-reports", { headers: otherHeaders });
+    expect(otherList.status).toBe(200);
+    expect(await otherList.json()).toMatchObject({ reports: [] });
+    expect((await request(`/api/v1/problem-reports/${report.id}`, { headers: otherHeaders })).status)
+      .toBe(404);
+
+    const studentMessage = await request(`/api/v1/problem-reports/${report.id}/messages`, {
+      method: "POST",
+      headers: reporterHeaders,
+      body: JSON.stringify({ body: "It happens most often after class.", internal: true }),
+    });
+    expect(studentMessage.status).toBe(201);
+
+    const staff = await signIn();
+    const staffHeaders = {
+      cookie: `monitor_session=${staff.sessionCookie}; monitor_csrf=${staff.csrfCookie}`,
+      "x-csrf-token": staff.csrfCookie,
+    };
+    const internal = await request(`/api/v1/problem-reports/${report.id}/messages`, {
+      method: "POST",
+      headers: staffHeaders,
+      body: JSON.stringify({ body: "Check campus access point telemetry.", internal: true }),
+    });
+    expect(internal.status).toBe(201);
+    const publicReply = await request(`/api/v1/problem-reports/${report.id}/messages`, {
+      method: "POST",
+      headers: staffHeaders,
+      body: JSON.stringify({ body: "We are checking the access point." }),
+    });
+    expect(publicReply.status).toBe(201);
+
+    const reporterMessages = await request(`/api/v1/problem-reports/${report.id}/messages`, {
+      headers: reporterHeaders,
+    });
+    expect(await reporterMessages.json()).toMatchObject({
+      messages: [
+        { body: "It happens most often after class.", internal: false },
+        { body: "We are checking the access point.", internal: false },
+      ],
+    });
+    const staffMessages = await request(`/api/v1/problem-reports/${report.id}/messages`, {
+      headers: staffHeaders,
+    });
+    expect(await staffMessages.json()).toMatchObject({
+      messages: [
+        { body: "It happens most often after class.", internal: false },
+        { body: "Check campus access point telemetry.", internal: true },
+        { body: "We are checking the access point.", internal: false },
+      ],
+    });
+
+    const reporterPostToSomeoneElsesReport = await request(
+      `/api/v1/problem-reports/${report.id}/messages`,
+      {
+        method: "POST",
+        headers: otherHeaders,
+        body: JSON.stringify({ body: "Can I see this report?" }),
+      },
+    );
+    expect(reporterPostToSomeoneElsesReport.status).toBe(404);
+
+    const assignedWithoutOwner = await request(`/api/v1/problem-reports/${report.id}/state`, {
+      method: "PATCH",
+      headers: staffHeaders,
+      body: JSON.stringify({ state: "assigned" }),
+    });
+    expect(assignedWithoutOwner.status).toBe(409);
+    expect(await assignedWithoutOwner.json()).toMatchObject({
+      error: { code: "PROBLEM_REPORT_STATE_CONFLICT" },
+    });
+
+    const priority = await request(`/api/v1/problem-reports/${report.id}/priority`, {
+      method: "PATCH",
+      headers: staffHeaders,
+      body: JSON.stringify({ priorityKey: "urgent" }),
+    });
+    expect(priority.status).toBe(200);
+    expect(await priority.json()).toMatchObject({ report: { priorityKey: "urgent" } });
+    const invalidPriority = await request(`/api/v1/problem-reports/${report.id}/priority`, {
+      method: "PATCH",
+      headers: staffHeaders,
+      body: JSON.stringify({ priorityKey: "wizard" }),
+    });
+    expect(invalidPriority.status).toBe(422);
+
+    const assignment = await request(`/api/v1/problem-reports/${report.id}/assignment`, {
+      method: "PUT",
+      headers: staffHeaders,
+      body: JSON.stringify({ assigneeId: repository.users.get("admin")!.id }),
+    });
+    expect(assignment.status).toBe(200);
+    expect(await assignment.json()).toMatchObject({
+      report: { state: "assigned", assignedToUsername: "admin" },
+    });
+    const invalidTransition = await request(`/api/v1/problem-reports/${report.id}/state`, {
+      method: "PATCH",
+      headers: staffHeaders,
+      body: JSON.stringify({ state: "open" }),
+    });
+    expect(invalidTransition.status).toBe(409);
+
+    const inProgress = await request(`/api/v1/problem-reports/${report.id}/state`, {
+      method: "PATCH",
+      headers: staffHeaders,
+      body: JSON.stringify({ state: "in_progress" }),
+    });
+    expect(inProgress.status).toBe(200);
+    const resolved = await request(`/api/v1/problem-reports/${report.id}/state`, {
+      method: "PATCH",
+      headers: staffHeaders,
+      body: JSON.stringify({ state: "resolved" }),
+    });
+    expect(resolved.status).toBe(200);
+    expect(await resolved.json()).toMatchObject({ report: { state: "resolved" } });
+    const closedReply = await request(`/api/v1/problem-reports/${report.id}/messages`, {
+      method: "POST",
+      headers: reporterHeaders,
+      body: JSON.stringify({ body: "The issue has returned." }),
+    });
+    expect(closedReply.status).toBe(409);
+    const reporterMutation = await request(`/api/v1/problem-reports/${report.id}/state`, {
+      method: "PATCH",
+      headers: reporterHeaders,
+      body: JSON.stringify({ state: "open" }),
+    });
+    expect(reporterMutation.status).toBe(403);
   });
 });

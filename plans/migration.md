@@ -1,0 +1,666 @@
+# Migration plan: Network Monitoring and Reporting
+
+Build a **new, independent application in a separate directory** using **Bun + Elysia + Vite + React**, keeping the existing Go application untouched as a reference and rollback option.
+
+This is a **scoped rebuild**, not a line-by-line conversion.
+
+## 1. Scope and assumptions
+
+For planning purposes:
+
+- **Monitoring** includes inventory, network checks, metrics, incidents and diagnostics.
+- **Reporting** includes both user-submitted network problems and generated monitoring summaries/exports.
+- PostgreSQL remains the database.
+- The first deployment should support Windows, matching the current environment.
+- Existing data should be preservable, but importing it is a deliberate migration step—not something development does automatically.
+- No production database changes occur during development.
+
+The interpretation of “reporting,” destination directory and data-import requirements should be confirmed before implementation.
+
+### Keep and rebuild
+
+| Area | Included functionality |
+|---|---|
+| Inventory | Campuses, device registration, locations, models and capability profiles |
+| Availability | TCP reachability, HTTP and DNS checks |
+| SNMP | Existing SNMPv2c checks and supported numeric measurements |
+| History | Observations, latency, metric history and freshness |
+| Incidents | Automatic opening, acknowledgement, recovery and resolution |
+| Dashboard | Campus health, device status, latency and incident summaries |
+| Problem reports | Submission, conversations, assignment, status and incident linking |
+| Monitoring reports | Availability, incidents, device performance and problem-report summaries |
+| Security | Accounts, sessions, permissions and audit logging |
+| Operations | Worker health, diagnostics, retention and monitoring settings |
+
+### Exclude from the new application
+
+- Pi-hole/AdGuard integrations and related UI.
+- DNS-filter policies.
+- Bandwidth restriction and enforcement features.
+- Policy definitions, versions and approvals.
+- Academic access requests and approval workflows.
+- Integration jobs for policy enforcement.
+- Daily usage limits and devices-per-user settings.
+- Coverage expansion planning.
+- Approval-only role.
+- Settings and documentation specific to those removed modules.
+
+**Keep DNS health checks and measured traffic metrics.** These monitor the network; they do not filter DNS or enforce bandwidth limits.
+
+### Defer unless explicitly requested
+
+- SNMPv3.
+- ICMP ping: current “reachable” checks use TCP, not ICMP.
+- Automatic network discovery.
+- Network configuration changes.
+- Email/SMS/push notifications.
+- Scheduled report delivery.
+- PDF generation.
+- Attachments.
+- Controller-specific integrations.
+- Redis, distributed queues or microservices.
+
+These should not delay the initial migration.
+
+---
+
+## 2. Directory and repository strategy
+
+Suggested destination:
+
+```text
+D:\Dev\Go\network-management          Existing application: unchanged
+D:\Dev\bun\manacq-network-monitoring            New application: proposed
+```
+
+The destination is a placeholder until confirmed.
+
+Use an independent Git repository with its own:
+
+- Dependencies and lockfile.
+- Environment configuration.
+- Database and credentials.
+- Build scripts.
+- Tests.
+- Deployment definitions.
+- Documentation.
+
+Do not copy `.env`, existing binaries, session data, development artifacts or secrets into the new repository.
+
+### Proposed structure
+
+```text
+network-monitoring/
+├── apps/
+│   ├── api/
+│   │   └── src/
+│   │       ├── modules/
+│   │       │   ├── auth/
+│   │       │   ├── inventory/
+│   │       │   ├── monitoring/
+│   │       │   ├── incidents/
+│   │       │   ├── problem-reports/
+│   │       │   ├── analytics/
+│   │       │   └── settings/
+│   │       └── index.ts
+│   ├── web/
+│   │   └── src/
+│   │       ├── app/
+│   │       ├── features/
+│   │       ├── components/
+│   │       └── lib/
+│   └── worker/
+│       └── src/
+├── packages/
+│   ├── contracts/
+│   ├── database/
+│   ├── domain/
+│   ├── probes/
+│   └── config/
+├── tools/
+│   ├── admin/
+│   └── migration/
+├── tests/
+│   ├── integration/
+│   ├── e2e/
+│   └── fixtures/
+├── deploy/
+├── docs/
+├── package.json
+├── bun.lock
+└── .env.example
+```
+
+Use Bun workspaces. Share domain logic and contracts, but never expose database code or secrets to the frontend.
+
+---
+
+## 3. Target architecture
+
+```text
+Browser
+   │
+   ▼
+React application
+   │ /api/v1
+   ▼
+Elysia API ───────────────► PostgreSQL
+                                ▲
+                                │
+                         Bun monitoring worker
+                                │
+                                ▼
+                         Network equipment
+```
+
+### Recommended stack
+
+| Concern | Choice |
+|---|---|
+| Runtime/package manager | Bun |
+| Language | TypeScript, strict mode |
+| API | Elysia |
+| Frontend | React + Vite |
+| Routing | React Router |
+| Server-state handling | TanStack Query |
+| Database | PostgreSQL |
+| Data access | Drizzle with a Bun-compatible PostgreSQL driver, validated first |
+| Schema changes | Reviewed, versioned SQL migrations |
+| API contracts | Elysia schemas and generated OpenAPI |
+| Unit/integration tests | Bun test |
+| Browser tests | Playwright |
+| Charts | A React chart library selected during the dashboard phase |
+
+Pin the actual versions after compatibility testing.
+
+### Deployment rules
+
+- API and worker remain separate processes.
+- Development uses Vite’s proxy for `/api`.
+- Production serves the React build and API under one origin.
+- The Vite development server is not the production frontend server.
+- PostgreSQL remains the only required stateful service.
+- Schema migrations run as an explicit deployment step, not independently from every process.
+
+---
+
+## 4. Database strategy
+
+### Recommended approach: new database with selective import
+
+Because the scope is shrinking substantially, create a clean database for the new application rather than modifying the old application’s schema.
+
+This provides:
+
+- No risk to the existing application during development.
+- No unwanted policy tables in the new schema.
+- A simpler migration history.
+- Explicit treatment of removed roles and settings.
+- Repeatable import rehearsals.
+
+### Preserve or map these entities
+
+- Users.
+- Campuses.
+- Devices and capability metadata.
+- Check definitions.
+- Observations and measured values.
+- Latest-check state.
+- Incidents and incident events.
+- Problem reports, messages and incident links.
+- Relevant monitoring settings.
+- Audit history where appropriate.
+
+Preserve UUIDs when practical to retain relationships. Handle identity sequences explicitly after importing numeric IDs.
+
+### Do not import into active modules
+
+- Policies and policy versions.
+- Academic access requests.
+- Enforcement integration jobs.
+- Coverage plans.
+- Policy-only settings.
+
+Those records remain in the original database and its backups. Historical audit entries mentioning removed modules can remain archived without recreating those features.
+
+### Import requirements
+
+The import tool must:
+
+1. Read the legacy database using read-only credentials.
+2. Validate its schema version.
+3. Support validation-only execution.
+4. Preserve timestamps and relationships.
+5. Reject unsupported check definitions rather than silently changing them.
+6. Produce row counts, mapping results and validation failures.
+7. Refuse accidental repeated imports unless explicitly supported.
+8. Never write to the legacy database.
+
+Do not copy the Goose migration-history table. The new database gets its own migration history.
+
+---
+
+## 5. Authentication and authorization
+
+Retain the current security model rather than replacing it with browser-stored JWTs.
+
+### Sessions
+
+- Opaque session token in an `HttpOnly` cookie.
+- Store only the token hash in PostgreSQL.
+- Secure cookies in production.
+- Appropriate SameSite policy.
+- CSRF protection for login and state-changing requests.
+- Session rotation after authentication.
+- Session expiry and logout.
+- Account disablement revokes access promptly.
+- Login rate limiting.
+- No secrets in application logs.
+
+Existing passwords are Argon2id PHC hashes. Test them against Bun’s password verification support before selecting the final implementation.
+
+**Plan to require a fresh login after cutover.** Preserving passwords does not require preserving active sessions.
+
+### Proposed roles
+
+| Role | Permissions |
+|---|---|
+| Student/reporter | View permitted network status; submit and view own reports |
+| Agent | Work the report queue and read monitoring data |
+| Network administrator | Manage inventory/checks and operate monitoring |
+| System administrator | Manage accounts, configuration and all monitoring functions |
+
+Remove the approval-only role from the new application.
+
+Any existing `approver` account requires an explicit mapping decision. Do not automatically promote it to administrator.
+
+All access restrictions must be enforced by the API, including ownership checks and exclusion of internal messages from student responses.
+
+---
+
+## 6. Monitoring engine
+
+This is the highest-risk part and should be validated before building most screens.
+
+### Supported checks
+
+| Check | Required behavior |
+|---|---|
+| TCP | Connect to a configured host and port |
+| HTTP | Check response status with bounded timeout and redirects |
+| DNS | Resolve the configured name and record the result |
+| SNMP | Read configured OIDs and supported metric sources |
+
+Do not call TCP reachability “ping” in the interface.
+
+### Shared probe contract
+
+Each probe returns:
+
+- Check identifier.
+- Observation timestamp.
+- Result: success, failure or unknown.
+- Latency where measured.
+- Optional measured value and unit.
+- Sanitized diagnostic detail.
+
+Staleness should be derived from observation age and scheduling expectations, not manufactured as a successful measurement.
+
+### Worker requirements
+
+- Bounded concurrent execution.
+- Per-check timeouts and cancellation.
+- Safe check claiming or leases.
+- No duplicate concurrent execution of the same check.
+- Expired-lease recovery after crashes.
+- Transactional observation/current-state/incident updates.
+- Worker heartbeat and last-successful-cycle visibility.
+- Graceful shutdown.
+- Controlled retry behavior.
+- Separate collector failures from confirmed target failures.
+
+A stopped worker or failed database connection must not make the whole network appear offline.
+
+### SNMP requirements
+
+Port the semantics in `internal/monitor/snmp.go` and its tests, including:
+
+- Scalar reads.
+- Client-table counts.
+- Counter-derived rates.
+- Signal aggregation.
+- Missing/unsupported OIDs.
+- Timeouts and malformed responses.
+- Counter resets and wraparound.
+- First-sample behavior when a rate cannot yet be calculated.
+- Large counter precision: do not blindly convert Counter64 values to JavaScript numbers.
+
+Keep simulated fixture equipment explicitly labelled. Never generate monitoring readings to fill empty charts.
+
+### Manual diagnostics
+
+Replace long-running probe work inside API requests with:
+
+1. Authorized request to run a check.
+2. Persisted execution request.
+3. Worker execution.
+4. UI polling for completion.
+
+Manual and scheduled execution must use the same probe implementation and concurrency safeguards.
+
+### Probe security
+
+The application intentionally reaches internal systems, so use configurable approved network ranges rather than a blanket ban on private addresses.
+
+Restrict:
+
+- Who can create targets.
+- Allowed protocols and ports.
+- Loopback, metadata and other sensitive destinations as appropriate.
+- Redirect destinations.
+- Response sizes and execution time.
+- Exposure of SNMP credentials in responses and logs.
+
+---
+
+## 7. Incidents and health calculations
+
+Extract the existing business rules into testable domain services.
+
+### Preserve
+
+- Configurable consecutive-failure thresholds.
+- Incident deduplication.
+- Acknowledgement and actor tracking.
+- Recovery recording.
+- Configurable auto-resolution after successful checks.
+- Manual resolution with audit history.
+- Incident timelines.
+- Links between incidents and user reports.
+
+Document deliberate behavior changes rather than copying implementation bugs.
+
+### Define metric semantics before implementing charts
+
+Specify:
+
+- Device health when its checks disagree.
+- Treatment of disabled and never-run checks.
+- When observations become stale.
+- How unknown periods affect availability.
+- Whether availability is sample-based or time-weighted.
+- Campus aggregation rules.
+- Partial reporting periods.
+- Latency aggregation.
+- Traffic-rate units and counter handling.
+
+Display collection gaps explicitly. An empty dataset must not become “100% uptime.”
+
+Use UTC storage, explicit display/report timezones and consistent time-range boundaries.
+
+---
+
+## 8. React application
+
+Build around monitoring tasks rather than recreating every legacy page.
+
+### Proposed navigation
+
+```text
+Overview
+Devices
+Incidents
+Problem reports
+Monitoring reports
+Diagnostics
+Settings
+```
+
+Students/reporters receive a smaller interface:
+
+```text
+Network status
+My reports
+Report a problem
+```
+
+### Main screens
+
+**Overview**
+- Campus health.
+- Healthy, degraded, failing and unknown counts.
+- Active incidents.
+- Recent monitoring activity.
+- Data freshness and worker health.
+
+**Devices**
+- Search, filters and server-side pagination.
+- Registration and editing.
+- Overview, checks, metrics, history and settings tabs.
+- Capability-aware empty states.
+
+**Incidents**
+- Filters by state, severity, campus and device.
+- Timeline.
+- Acknowledge/resolve actions.
+- Related reports.
+
+**Problem reports**
+- Submission and own-report tracking.
+- Staff queue.
+- Assignment, priority and status.
+- Public replies and internal notes.
+- Correlated monitoring evidence.
+- Incident linking.
+- Existing SLA targets retained initially, unless intentionally removed.
+
+**Monitoring reports**
+- Date range and campus/device filters.
+- Availability summary.
+- Incident frequency and duration.
+- Latency and supported metric trends.
+- Problem-report counts and resolution metrics.
+- CSV export and print-friendly views.
+
+**Diagnostics**
+- API/database readiness.
+- Worker heartbeat.
+- Check freshness.
+- Manual execution status.
+- Sanitized recent errors.
+
+**Settings**
+- Monitoring intervals and thresholds.
+- Incident recovery rules.
+- Relevant report categories and SLA targets.
+- Retention.
+- Accounts and permissions.
+
+### UI standards
+
+- URL-backed filters and tabs.
+- Loading, empty, stale, permission-denied and error states.
+- Accessible forms and keyboard navigation.
+- Responsive layouts.
+- No invented readings or misleading charts.
+- Background polling initially; WebSockets are unnecessary for the first release.
+
+---
+
+## 9. API design
+
+Use versioned endpoints under `/api/v1`.
+
+| Area | Example routes |
+|---|---|
+| Authentication | `/auth/session`, `/auth/login`, `/auth/logout` |
+| Inventory | `/campuses`, `/devices`, `/devices/:id` |
+| Checks | `/devices/:id/checks`, `/checks/:id` |
+| Observations | `/checks/:id/observations` |
+| Manual execution | `/checks/:id/runs`, `/check-runs/:id` |
+| Dashboard | `/overview`, `/campuses/:id/health` |
+| Incidents | `/incidents`, `/incidents/:id/events` |
+| Problem reports | `/problem-reports`, `/problem-reports/:id/messages` |
+| Analytics | `/analytics/availability`, `/analytics/incidents` |
+| Exports | `/exports/availability.csv` |
+| Operations | `/diagnostics`, `/settings`, `/users` |
+
+Retain `/healthz` for process liveness and `/readyz` for database-backed readiness.
+
+API conventions:
+
+- Request and response validation.
+- Stable machine-readable error codes.
+- Parameterized SQL.
+- Allowlisted sorting and bounded pagination.
+- Consistent timestamp/ID serialization.
+- Explicit decimal and bigint handling.
+- Response schemas that prevent accidental secret disclosure.
+- Export access checks identical to screen access checks.
+- CSV formula-injection protection.
+- Request IDs and structured logs.
+
+---
+
+## 10. Implementation phases and gates
+
+| Phase | Deliverables | Completion gate |
+|---|---|---|
+| **0. Scope and baseline** | Confirm removals, reporting meaning, destination, role mapping and data needs; inventory retained workflows | Approved feature matrix |
+| **1. Compatibility spikes** | PostgreSQL driver, Argon2id verification, TCP/HTTP/DNS/SNMP, Windows process behavior | All critical dependencies work under the selected Bun version |
+| **2. Foundation** | Workspace, strict TypeScript, configuration, logging, migrations, API shell, React shell and test setup | Reproducible build and isolated test database |
+| **3. Identity and inventory** | Sessions, permissions, account CLI, campuses, devices and check definitions | Role/ownership tests and working inventory flow |
+| **4. Monitoring vertical slice** | Worker scheduling, probes, observations, freshness and device history | Real fixture result visible end-to-end; duplicate/crash tests pass |
+| **5. Incidents and dashboard** | Threshold rules, dedupe, timelines, summaries and charts | Domain tests and dashboard/query agreement |
+| **6. Problem reporting** | Student flow, queue, messages, assignment, evidence and SLA behavior | Ownership/privacy and lifecycle tests pass |
+| **7. Analytics and exports** | Defined report calculations, filters, CSV and print views | Report totals match independently verified SQL |
+| **8. Import and hardening** | Legacy importer, rehearsals, security tests, retention and load tests | Counts, relationships and representative history verified |
+| **9. Deployment and pilot** | Service definitions, backups, restore procedure and pilot instance | Sustained real monitoring and successful recovery tests |
+| **10. Cutover** | Final import, traffic switch and operational verification | Signed-off acceptance checklist |
+
+Build vertical slices: API, database, worker behavior and UI together. Avoid implementing the entire backend before validating that the frontend and real probes work with it.
+
+---
+
+## 11. Verification plan
+
+### Unit tests
+
+- Role permissions.
+- Session handling.
+- Input validation.
+- Incident transitions and deduplication.
+- Availability/freshness calculations.
+- Counter-to-rate conversion.
+- SLA calculations.
+- Report time boundaries.
+
+### PostgreSQL integration tests
+
+- Migration from an empty database.
+- Import transformations.
+- Foreign keys and ID preservation.
+- Observation/incident transactions.
+- Worker leases and restart behavior.
+- Filtering and pagination.
+- Retention without damaging linked records.
+- Representative analytics queries.
+
+Use isolated test databases or schemas—never the pilot database.
+
+### Probe tests
+
+Use controlled local fixtures for:
+
+- TCP success/refusal/timeout.
+- HTTP expected/unexpected status and redirects.
+- DNS success/failure.
+- SNMP scalar/table/counter/signal readings.
+- Unsupported data and partial failures.
+
+### Browser tests
+
+- Login/logout for each role.
+- Student cannot read another student’s report.
+- Internal staff notes never appear to students.
+- Unauthorized direct API requests fail.
+- Register device → configure check → observe real result.
+- Failure → incident → recovery.
+- Submit report → staff reply → resolution.
+- Filters, pagination and CSV access.
+
+### Reliability tests
+
+- Database interruption.
+- Worker crash and restart.
+- Duplicate worker startup.
+- Slow/unreachable devices.
+- API restart during a report submission.
+- Backup restoration.
+- Representative fleet/history load.
+
+Set performance targets from the expected number of devices, check intervals, retention and concurrent users—not arbitrary guesses.
+
+---
+
+## 12. Deployment, cutover and rollback
+
+### Development and pilot
+
+- Separate database, service names and ports.
+- Legacy application continues unchanged.
+- New probes target fixtures first.
+- Pilot checks against real equipment run only after authorization.
+- Avoid doubling the probe load across the whole fleet during parallel testing.
+
+### Production cutover
+
+1. Rehearse the import and record its duration.
+2. Verify backups can actually be restored.
+3. Announce a short maintenance window.
+4. Stop legacy writes and the legacy worker.
+5. Take the final consistent database snapshot/export.
+6. Run and validate the import.
+7. Start the new API and worker.
+8. Switch the application URL/proxy.
+9. Require fresh logins.
+10. Verify monitoring, incident rules, permissions and report submission.
+11. Watch logs, worker heartbeat and freshness during the observation window.
+
+### Rollback
+
+Keep the old application and database intact.
+
+If rollback is required:
+
+- Stop the new worker before restarting the old one.
+- Switch traffic back.
+- Preserve the new database for investigation.
+- Reconcile reports, messages and other writes created after cutover.
+
+**Rollback is not automatically lossless once the new application accepts writes.** Define that reconciliation procedure before launch.
+
+---
+
+## 13. Final acceptance criteria
+
+The migration is complete when:
+
+- [ ] The new application runs independently in its own directory.
+- [ ] The original repository and database remain unchanged.
+- [ ] Removed policy/enforcement modules are absent from the new application.
+- [ ] Supported probes produce real, verified observations.
+- [ ] Unknown and stale states are distinct from outages.
+- [ ] Incidents open, deduplicate, recover and resolve correctly.
+- [ ] Students can submit reports without exposing other users’ data.
+- [ ] Staff can investigate reports using actual monitoring evidence.
+- [ ] Monitoring reports and exports match documented calculations.
+- [ ] Existing passwords and selected historical data migrate successfully.
+- [ ] API and worker run reliably as services on the target OS.
+- [ ] Security, integration and browser tests pass.
+- [ ] Backup restoration and rollback procedures are verified.
+- [ ] Setup, deployment and operations documentation matches the new stack.
+
+**Recommended first milestone:** in the new directory, prove **existing password verification + PostgreSQL access + all four probe types**, then build one complete device-monitoring flow. That validates the riskiest assumptions before committing to the full rebuild.
+
+Execute this plan as incremental vertical slices. Track completed work in Git history; phases remain open until their completion gates are met.

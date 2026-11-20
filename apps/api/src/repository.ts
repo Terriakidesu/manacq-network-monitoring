@@ -134,6 +134,116 @@ export type IncidentMutationResult =
   | { kind: "not_found" }
   | { kind: "conflict"; currentStatus: IncidentStatus };
 
+export type ProblemReportState =
+  | "open"
+  | "assigned"
+  | "in_progress"
+  | "waiting_reporter"
+  | "awaiting_verification"
+  | "resolved";
+
+export interface ProblemReportCategory {
+  key: string;
+  label: string;
+  defaultPriority: string;
+}
+
+export interface ProblemReportPriority {
+  key: string;
+  label: string;
+  responseMinutes: number;
+  resolutionHours: number;
+}
+
+export interface ProblemReportOptionUser {
+  id: string;
+  username: string;
+  role: UserRole;
+}
+
+export interface ProblemReportOptions {
+  categories: ProblemReportCategory[];
+  priorities: ProblemReportPriority[];
+  campuses: Pick<Campus, "id" | "name">[];
+  devices: Pick<DeviceSummary, "id" | "campusId" | "campusName" | "name">[];
+  staff: ProblemReportOptionUser[];
+}
+
+export interface ProblemReportFilters {
+  state?: ProblemReportState | "active" | "overdue";
+  query?: string;
+  priorityKey?: string;
+  assignment?: "mine" | "unassigned";
+  assigneeId?: string;
+}
+
+export interface ProblemReportIncidentLink {
+  id: string;
+  status: IncidentStatus;
+  openedAt: string;
+  deviceId: string;
+  deviceName: string;
+}
+
+export interface ProblemReportSummary {
+  id: string;
+  reference: string;
+  reporterId: string;
+  reporterUsername: string;
+  subject: string;
+  description: string;
+  categoryKey: string;
+  categoryLabel: string;
+  campusId: string;
+  campusName: string;
+  deviceId: string | null;
+  deviceName: string | null;
+  state: ProblemReportState;
+  priorityKey: string;
+  priorityLabel: string;
+  assignedTo: string | null;
+  assignedToUsername: string | null;
+  startedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  resolvedAt: string | null;
+  firstResponseAt: string | null;
+  responseDueAt: string;
+  resolutionDueAt: string;
+  responseSla: "met" | "breached" | "overdue" | "due";
+  resolutionSla: "met" | "breached" | "overdue" | "due";
+  slaState: "met" | "breached" | "overdue" | "on_track";
+}
+
+export interface ProblemReportMessage {
+  id: string;
+  reportId: string;
+  authorId: string;
+  authorUsername: string;
+  body: string;
+  internal: boolean;
+  createdAt: string;
+}
+
+export type ProblemReportMutationResult =
+  | { kind: "updated"; report: ProblemReportSummary }
+  | { kind: "not_found" }
+  | {
+      kind: "conflict";
+      reason: "invalid_transition" | "missing_assignee" | "resolved" | "already_linked";
+    }
+  | { kind: "invalid_assignee" }
+  | { kind: "invalid_priority" }
+  | { kind: "incident_mismatch" };
+
+export type CreateProblemReportResult =
+  | { kind: "created"; report: ProblemReportSummary }
+  | { kind: "invalid_category" | "invalid_campus" | "invalid_device" };
+
+export type AddProblemReportMessageResult =
+  | { kind: "created" }
+  | { kind: "not_found" | "forbidden" | "resolved" };
+
 export interface AppRepository {
   ready(): Promise<boolean>;
   userByUsername(username: string): Promise<(SafeUser & { passwordHash: string }) | null>;
@@ -159,6 +269,53 @@ export interface AppRepository {
     actorId: string,
     detail: string | null,
   ): Promise<IncidentMutationResult>;
+  problemReportOptions(isStaff: boolean): Promise<ProblemReportOptions>;
+  listProblemReports(
+    reporterId: string | null,
+    filters: ProblemReportFilters,
+  ): Promise<ProblemReportSummary[]>;
+  getProblemReport(
+    reportId: string,
+    reporterId: string | null,
+  ): Promise<ProblemReportSummary | null>;
+  problemReportIncidents(reportId: string): Promise<ProblemReportIncidentLink[]>;
+  problemReportMessages(reportId: string, includeInternal: boolean): Promise<ProblemReportMessage[]>;
+  createProblemReport(input: {
+    reporterId: string;
+    subject: string;
+    description: string;
+    categoryKey: string;
+    campusId: string;
+    deviceId: string | null;
+    startedAt: Date | null;
+  }): Promise<CreateProblemReportResult>;
+  addProblemReportMessage(
+    reportId: string,
+    authorId: string,
+    reporterId: string | null,
+    body: string,
+    internal: boolean,
+  ): Promise<AddProblemReportMessageResult>;
+  updateProblemReportState(
+    reportId: string,
+    actorId: string,
+    state: ProblemReportState,
+  ): Promise<ProblemReportMutationResult>;
+  updateProblemReportPriority(
+    reportId: string,
+    actorId: string,
+    priorityKey: string,
+  ): Promise<ProblemReportMutationResult>;
+  assignProblemReport(
+    reportId: string,
+    actorId: string,
+    assignedTo: string | null,
+  ): Promise<ProblemReportMutationResult>;
+  linkProblemReportIncident(
+    reportId: string,
+    actorId: string,
+    incidentId: string,
+  ): Promise<ProblemReportMutationResult>;
 }
 
 interface DeviceRow {
@@ -216,6 +373,124 @@ interface IncidentEventRow {
   actor: string | null;
   created_at: Date;
 }
+
+interface ProblemReportRow {
+  id: string;
+  reference: string;
+  reporter_id: string;
+  reporter_username: string;
+  subject: string;
+  description: string;
+  category_key: string;
+  category_label: string;
+  campus_id: string;
+  campus_name: string;
+  device_id: string | null;
+  device_name: string | null;
+  state: ProblemReportState;
+  priority_key: string;
+  priority_label: string;
+  assigned_to: string | null;
+  assigned_to_username: string | null;
+  started_at: Date | null;
+  created_at: Date;
+  updated_at: Date;
+  resolved_at: Date | null;
+  first_response_at: Date | null;
+  response_due_at: Date;
+  resolution_due_at: Date;
+  response_sla: ProblemReportSummary["responseSla"];
+  resolution_sla: ProblemReportSummary["resolutionSla"];
+  sla_state: ProblemReportSummary["slaState"];
+}
+
+interface ProblemReportMessageRow {
+  id: string;
+  report_id: string;
+  author_id: string;
+  author_username: string;
+  body: string;
+  internal: boolean;
+  created_at: Date;
+}
+
+function mapProblemReport(row: ProblemReportRow): ProblemReportSummary {
+  return {
+    id: row.id,
+    reference: row.reference,
+    reporterId: row.reporter_id,
+    reporterUsername: row.reporter_username,
+    subject: row.subject,
+    description: row.description,
+    categoryKey: row.category_key,
+    categoryLabel: row.category_label,
+    campusId: row.campus_id,
+    campusName: row.campus_name,
+    deviceId: row.device_id,
+    deviceName: row.device_name,
+    state: row.state,
+    priorityKey: row.priority_key,
+    priorityLabel: row.priority_label,
+    assignedTo: row.assigned_to,
+    assignedToUsername: row.assigned_to_username,
+    startedAt: row.started_at?.toISOString() ?? null,
+    createdAt: row.created_at.toISOString(),
+    updatedAt: row.updated_at.toISOString(),
+    resolvedAt: row.resolved_at?.toISOString() ?? null,
+    firstResponseAt: row.first_response_at?.toISOString() ?? null,
+    responseDueAt: row.response_due_at.toISOString(),
+    resolutionDueAt: row.resolution_due_at.toISOString(),
+    responseSla: row.response_sla,
+    resolutionSla: row.resolution_sla,
+    slaState: row.sla_state,
+  };
+}
+
+const problemReportTransitions: Record<ProblemReportState, readonly ProblemReportState[]> = {
+  open: ["assigned", "in_progress", "waiting_reporter", "awaiting_verification", "resolved"],
+  assigned: ["in_progress", "waiting_reporter", "awaiting_verification", "resolved"],
+  in_progress: ["waiting_reporter", "awaiting_verification", "resolved"],
+  waiting_reporter: ["in_progress", "awaiting_verification", "resolved"],
+  awaiting_verification: ["in_progress", "resolved"],
+  resolved: ["open"],
+};
+
+const problemReportSelect = `
+  SELECT r.id, r.reference, r.reporter_id, reporter.username AS reporter_username,
+    r.subject, r.description, r.category_key, category.label AS category_label,
+    r.campus_id, campus.name AS campus_name, r.device_id, device.name AS device_name,
+    r.state, r.priority_key, priority.label AS priority_label,
+    r.assigned_to, assignee.username AS assigned_to_username, r.started_at,
+    r.created_at, r.updated_at, r.resolved_at, r.first_response_at,
+    r.response_due_at, r.resolution_due_at,
+    CASE
+      WHEN r.first_response_at IS NOT NULL AND r.first_response_at <= r.response_due_at THEN 'met'
+      WHEN r.first_response_at IS NOT NULL THEN 'breached'
+      WHEN now() > r.response_due_at THEN 'overdue'
+      ELSE 'due'
+    END AS response_sla,
+    CASE
+      WHEN r.resolved_at IS NOT NULL AND r.resolved_at <= r.resolution_due_at THEN 'met'
+      WHEN r.resolved_at IS NOT NULL THEN 'breached'
+      WHEN now() > r.resolution_due_at THEN 'overdue'
+      ELSE 'due'
+    END AS resolution_sla,
+    CASE
+      WHEN (r.first_response_at IS NOT NULL AND r.first_response_at > r.response_due_at)
+        OR (r.resolved_at IS NOT NULL AND r.resolved_at > r.resolution_due_at) THEN 'breached'
+      WHEN (r.first_response_at IS NULL AND now() > r.response_due_at)
+        OR (r.resolved_at IS NULL AND now() > r.resolution_due_at) THEN 'overdue'
+      WHEN r.resolved_at IS NOT NULL THEN 'met'
+      ELSE 'on_track'
+    END AS sla_state
+  FROM problem_reports r
+  JOIN users reporter ON reporter.id = r.reporter_id
+  JOIN problem_report_categories category ON category.key = r.category_key
+  JOIN campuses campus ON campus.id = r.campus_id
+  LEFT JOIN devices device ON device.id = r.device_id
+  JOIN problem_report_priorities priority ON priority.key = r.priority_key
+  LEFT JOIN users assignee ON assignee.id = r.assigned_to
+`;
 
 function mapIncident(row: IncidentRow): IncidentSummary {
   return {
@@ -647,6 +922,494 @@ export class PostgresRepository implements AppRepository {
     if (outcome.kind !== "updated") return outcome;
     const incident = await this.getIncident(incidentId);
     return incident ? { kind: "updated", incident } : { kind: "not_found" };
+  }
+
+  async problemReportOptions(isStaff: boolean): Promise<ProblemReportOptions> {
+    const [categories, priorities, campuses, devices] = await Promise.all([
+      this.sql<{ key: string; label: string; default_priority: string }[]>`
+        SELECT key, label, default_priority
+        FROM problem_report_categories ORDER BY sort_order, label
+      `,
+      this.sql<{
+        key: string;
+        label: string;
+        response_minutes: number;
+        resolution_hours: number;
+      }[]>`
+        SELECT key, label, response_minutes, resolution_hours
+        FROM problem_report_priorities ORDER BY sort_order, label
+      `,
+      this.sql<{ id: string; name: string }[]>`
+        SELECT id, name FROM campuses ORDER BY name
+      `,
+      this.sql<{
+        id: string;
+        campus_id: string;
+        campus_name: string;
+        name: string;
+      }[]>`
+        SELECT d.id, d.campus_id, c.name AS campus_name, d.name
+        FROM devices d
+        JOIN campuses c ON c.id = d.campus_id
+        ORDER BY c.name, d.name
+      `,
+    ]);
+    const staff = isStaff
+      ? await this.sql<ProblemReportOptionUser[]>`
+          SELECT id, username, role FROM users
+          WHERE disabled_at IS NULL
+            AND role IN ('agent', 'network_admin', 'system_admin')
+          ORDER BY username
+        `
+      : [];
+    return {
+      categories: categories.map((row) => ({
+        key: row.key,
+        label: row.label,
+        defaultPriority: row.default_priority,
+      })),
+      priorities: priorities.map((row) => ({
+        key: row.key,
+        label: row.label,
+        responseMinutes: row.response_minutes,
+        resolutionHours: row.resolution_hours,
+      })),
+      campuses: campuses.map(({ id, name }) => ({ id, name })),
+      devices: devices.map((row) => ({
+        id: row.id,
+        campusId: row.campus_id,
+        campusName: row.campus_name,
+        name: row.name,
+      })),
+      staff,
+    };
+  }
+
+  async listProblemReports(
+    reporterId: string | null,
+    filters: ProblemReportFilters,
+  ): Promise<ProblemReportSummary[]> {
+    const state = filters.state ?? "";
+    const query = filters.query?.trim() ?? "";
+    const priorityKey = filters.priorityKey ?? "";
+    const assignment = filters.assignment ?? "";
+    const assigneeId = filters.assigneeId ?? null;
+    const rows = await this.sql.unsafe<ProblemReportRow[]>(
+      `${problemReportSelect}
+       WHERE ($1::uuid IS NULL OR r.reporter_id = $1::uuid)
+         AND (
+           $2 = ''
+           OR ($2 = 'active' AND r.resolved_at IS NULL)
+           OR ($2 = 'resolved' AND r.resolved_at IS NOT NULL)
+           OR ($2 = 'overdue' AND r.resolved_at IS NULL AND (
+             (r.first_response_at IS NULL AND now() > r.response_due_at)
+             OR (r.first_response_at IS NOT NULL AND r.first_response_at > r.response_due_at)
+             OR now() > r.resolution_due_at
+           ))
+           OR r.state = $2
+         )
+         AND ($3 = '' OR r.reference ILIKE '%' || $3 || '%'
+           OR r.subject ILIKE '%' || $3 || '%'
+           OR reporter.username ILIKE '%' || $3 || '%'
+           OR campus.name ILIKE '%' || $3 || '%'
+           OR device.name ILIKE '%' || $3 || '%')
+         AND ($4 = '' OR r.priority_key = $4)
+         AND ($5 = ''
+           OR ($5 = 'mine' AND r.assigned_to = $6::uuid)
+           OR ($5 = 'unassigned' AND r.assigned_to IS NULL))
+       ORDER BY (r.resolved_at IS NULL) DESC, r.updated_at DESC
+       LIMIT 300`,
+      [reporterId, state, query, priorityKey, assignment, assigneeId],
+    );
+    return rows.map(mapProblemReport);
+  }
+
+  async getProblemReport(
+    reportId: string,
+    reporterId: string | null,
+  ): Promise<ProblemReportSummary | null> {
+    const rows = await this.sql.unsafe<ProblemReportRow[]>(
+      `${problemReportSelect}
+       WHERE r.id = $1::uuid
+         AND ($2::uuid IS NULL OR r.reporter_id = $2::uuid)`,
+      [reportId, reporterId],
+    );
+    return rows[0] ? mapProblemReport(rows[0]) : null;
+  }
+
+  async problemReportIncidents(reportId: string): Promise<ProblemReportIncidentLink[]> {
+    const rows = await this.sql<{
+      id: string;
+      status: IncidentStatus;
+      opened_at: Date;
+      device_id: string;
+      device_name: string;
+    }[]>`
+      SELECT i.id, i.status, i.opened_at, d.id AS device_id, d.name AS device_name
+      FROM problem_report_incidents link
+      JOIN incidents i ON i.id = link.incident_id
+      JOIN checks ch ON ch.id = i.check_id
+      JOIN devices d ON d.id = ch.device_id
+      WHERE link.report_id = ${reportId}
+      ORDER BY i.opened_at DESC
+    `;
+    return rows.map((row) => ({
+      id: row.id,
+      status: row.status,
+      openedAt: row.opened_at.toISOString(),
+      deviceId: row.device_id,
+      deviceName: row.device_name,
+    }));
+  }
+
+  async problemReportMessages(
+    reportId: string,
+    includeInternal: boolean,
+  ): Promise<ProblemReportMessage[]> {
+    const rows = await this.sql<ProblemReportMessageRow[]>`
+      SELECT message.id, message.report_id, message.author_id,
+        author.username AS author_username, message.body, message.internal,
+        message.created_at
+      FROM problem_report_messages message
+      JOIN users author ON author.id = message.author_id
+      WHERE message.report_id = ${reportId}
+        AND (${includeInternal} OR NOT message.internal)
+      ORDER BY message.created_at, message.id
+    `;
+    return rows.map((row) => ({
+      id: row.id,
+      reportId: row.report_id,
+      authorId: row.author_id,
+      authorUsername: row.author_username,
+      body: row.body,
+      internal: row.internal,
+      createdAt: row.created_at.toISOString(),
+    }));
+  }
+
+  async createProblemReport(input: {
+    reporterId: string;
+    subject: string;
+    description: string;
+    categoryKey: string;
+    campusId: string;
+    deviceId: string | null;
+    startedAt: Date | null;
+  }): Promise<CreateProblemReportResult> {
+    const outcome = await this.sql.begin(async (transaction) => {
+      const campuses = await transaction<{ id: string }[]>`
+        SELECT id FROM campuses WHERE id = ${input.campusId}
+      `;
+      if (!campuses[0]) return { kind: "invalid_campus" as const };
+
+      if (input.deviceId) {
+        const devices = await transaction<{ id: string }[]>`
+          SELECT id FROM devices
+          WHERE id = ${input.deviceId} AND campus_id = ${input.campusId}
+        `;
+        if (!devices[0]) return { kind: "invalid_device" as const };
+      }
+
+      const inserted = await transaction<{ id: string }[]>`
+        INSERT INTO problem_reports (
+          reference, reporter_id, subject, description, category_key,
+          campus_id, device_id, priority_key, started_at,
+          response_due_at, resolution_due_at
+        )
+        SELECT
+          'PR-' || to_char(now() AT TIME ZONE 'UTC', 'YYMMDD') || '-'
+            || lpad(reference_number.value, GREATEST(4, length(reference_number.value)), '0'),
+          ${input.reporterId}, ${input.subject}, ${input.description},
+          category.key, ${input.campusId}, ${input.deviceId},
+          priority.key, ${input.startedAt},
+          now() + priority.response_minutes * interval '1 minute',
+          now() + priority.resolution_hours * interval '1 hour'
+        FROM problem_report_categories category
+        JOIN problem_report_priorities priority
+          ON priority.key = category.default_priority
+        CROSS JOIN LATERAL (
+          SELECT nextval('problem_report_reference_seq')::text AS value
+        ) reference_number
+        WHERE category.key = ${input.categoryKey}
+        RETURNING id
+      `;
+      const reportId = inserted[0]?.id;
+      if (!reportId) return { kind: "invalid_category" as const };
+
+      if (input.deviceId) {
+        const activeIncidents = await transaction<{ id: string }[]>`
+          SELECT incident.id
+          FROM incidents incident
+          JOIN checks ch ON ch.id = incident.check_id
+          WHERE ch.device_id = ${input.deviceId}
+            AND incident.status IN ('open', 'acknowledged', 'recovered')
+          ORDER BY incident.opened_at DESC
+          LIMIT 2
+        `;
+        if (activeIncidents.length === 1) {
+          await transaction`
+            INSERT INTO problem_report_incidents (report_id, incident_id, linked_by)
+            VALUES (${reportId}, ${activeIncidents[0]!.id}, ${input.reporterId})
+          `;
+        }
+      }
+      await transaction`
+        INSERT INTO audit_log (actor_id, action, entity_type, entity_id)
+        VALUES (${input.reporterId}, 'problem_report.create', 'problem_report', ${reportId})
+      `;
+      return { kind: "created" as const, reportId };
+    });
+    if (outcome.kind !== "created") return outcome;
+    const report = await this.getProblemReport(outcome.reportId, null);
+    return report ? { kind: "created", report } : { kind: "invalid_category" };
+  }
+
+  async addProblemReportMessage(
+    reportId: string,
+    authorId: string,
+    reporterId: string | null,
+    body: string,
+    internal: boolean,
+  ): Promise<AddProblemReportMessageResult> {
+    return this.sql.begin(async (transaction) => {
+      const reports = await transaction<{
+        reporter_id: string;
+        resolved_at: Date | null;
+      }[]>`
+        SELECT reporter_id, resolved_at
+        FROM problem_reports WHERE id = ${reportId} FOR UPDATE
+      `;
+      const report = reports[0];
+      if (!report) return { kind: "not_found" as const };
+      if (reporterId && report.reporter_id !== reporterId) {
+        return { kind: "forbidden" as const };
+      }
+      if (report.resolved_at) return { kind: "resolved" as const };
+
+      const isInternal = reporterId === null && internal;
+      await transaction`
+        INSERT INTO problem_report_messages (report_id, author_id, body, internal)
+        VALUES (${reportId}, ${authorId}, ${body}, ${isInternal})
+      `;
+      await transaction`
+        UPDATE problem_reports
+        SET updated_at = now(),
+            first_response_at = CASE
+              WHEN ${reporterId === null && !isInternal}
+                THEN COALESCE(first_response_at, now())
+              ELSE first_response_at
+            END
+        WHERE id = ${reportId}
+      `;
+      await transaction`
+        INSERT INTO audit_log (actor_id, action, entity_type, entity_id)
+        VALUES (${authorId}, 'problem_report.message', 'problem_report', ${reportId})
+      `;
+      return { kind: "created" as const };
+    });
+  }
+
+  async updateProblemReportState(
+    reportId: string,
+    actorId: string,
+    state: ProblemReportState,
+  ): Promise<ProblemReportMutationResult> {
+    const outcome = await this.sql.begin(async (transaction) => {
+      const rows = await transaction<{
+        state: ProblemReportState;
+        assigned_to: string | null;
+      }[]>`
+        SELECT state, assigned_to
+        FROM problem_reports WHERE id = ${reportId} FOR UPDATE
+      `;
+      const current = rows[0];
+      if (!current) return { kind: "not_found" as const };
+      if (current.state === state) return { kind: "updated" as const };
+      if (state === "assigned" && !current.assigned_to) {
+        return { kind: "conflict" as const, reason: "missing_assignee" as const };
+      }
+      if (!problemReportTransitions[current.state].includes(state)) {
+        return { kind: "conflict" as const, reason: "invalid_transition" as const };
+      }
+      await transaction`
+        UPDATE problem_reports
+        SET state = ${state},
+            resolved_at = CASE WHEN ${state} = 'resolved' THEN now() ELSE NULL END,
+            updated_at = now()
+        WHERE id = ${reportId}
+      `;
+      await transaction`
+        INSERT INTO problem_report_messages (report_id, author_id, body, internal)
+        VALUES (
+          ${reportId}, ${actorId},
+          ${`State changed from ${current.state} to ${state}.`}, true
+        )
+      `;
+      await transaction`
+        INSERT INTO audit_log (actor_id, action, entity_type, entity_id)
+        VALUES (${actorId}, 'problem_report.state', 'problem_report', ${reportId})
+      `;
+      return { kind: "updated" as const };
+    });
+    if (outcome.kind !== "updated") return outcome;
+    const report = await this.getProblemReport(reportId, null);
+    return report ? { kind: "updated", report } : { kind: "not_found" };
+  }
+
+  async updateProblemReportPriority(
+    reportId: string,
+    actorId: string,
+    priorityKey: string,
+  ): Promise<ProblemReportMutationResult> {
+    const outcome = await this.sql.begin(async (transaction) => {
+      const priorities = await transaction<{
+        response_minutes: number;
+        resolution_hours: number;
+      }[]>`
+        SELECT response_minutes, resolution_hours
+        FROM problem_report_priorities WHERE key = ${priorityKey}
+      `;
+      const priority = priorities[0];
+      if (!priority) return { kind: "invalid_priority" as const };
+      const reports = await transaction<{
+        priority_key: string;
+        created_at: Date;
+      }[]>`
+        SELECT priority_key, created_at
+        FROM problem_reports WHERE id = ${reportId} FOR UPDATE
+      `;
+      const current = reports[0];
+      if (!current) return { kind: "not_found" as const };
+      if (current.priority_key === priorityKey) return { kind: "updated" as const };
+      await transaction`
+        UPDATE problem_reports
+        SET priority_key = ${priorityKey},
+            response_due_at = created_at + ${priority.response_minutes} * interval '1 minute',
+            resolution_due_at = created_at + ${priority.resolution_hours} * interval '1 hour',
+            updated_at = now()
+        WHERE id = ${reportId}
+      `;
+      await transaction`
+        INSERT INTO problem_report_messages (report_id, author_id, body, internal)
+        VALUES (
+          ${reportId}, ${actorId},
+          ${`Priority changed from ${current.priority_key} to ${priorityKey}.`}, true
+        )
+      `;
+      await transaction`
+        INSERT INTO audit_log (actor_id, action, entity_type, entity_id)
+        VALUES (${actorId}, 'problem_report.priority', 'problem_report', ${reportId})
+      `;
+      return { kind: "updated" as const };
+    });
+    if (outcome.kind !== "updated") return outcome;
+    const report = await this.getProblemReport(reportId, null);
+    return report ? { kind: "updated", report } : { kind: "not_found" };
+  }
+
+  async assignProblemReport(
+    reportId: string,
+    actorId: string,
+    assignedTo: string | null,
+  ): Promise<ProblemReportMutationResult> {
+    const outcome = await this.sql.begin(async (transaction) => {
+      let username: string | null = null;
+      if (assignedTo) {
+        const users = await transaction<{ username: string }[]>`
+          SELECT username FROM users
+          WHERE id = ${assignedTo}
+            AND disabled_at IS NULL
+            AND role IN ('agent', 'network_admin', 'system_admin')
+        `;
+        username = users[0]?.username ?? null;
+        if (!username) return { kind: "invalid_assignee" as const };
+      }
+      const reports = await transaction<{
+        assigned_to: string | null;
+        state: ProblemReportState;
+      }[]>`
+        SELECT assigned_to, state
+        FROM problem_reports WHERE id = ${reportId} FOR UPDATE
+      `;
+      const current = reports[0];
+      if (!current) return { kind: "not_found" as const };
+      if (current.assigned_to === assignedTo) return { kind: "updated" as const };
+      const state = assignedTo && current.state === "open"
+        ? "assigned"
+        : !assignedTo && current.state === "assigned"
+          ? "open"
+          : current.state;
+      await transaction`
+        UPDATE problem_reports
+        SET assigned_to = ${assignedTo},
+            state = ${state},
+            updated_at = now()
+        WHERE id = ${reportId}
+      `;
+      await transaction`
+        INSERT INTO problem_report_messages (report_id, author_id, body, internal)
+        VALUES (
+          ${reportId}, ${actorId},
+          ${assignedTo ? `Assigned to ${username}.` : "Assignment cleared."}, true
+        )
+      `;
+      await transaction`
+        INSERT INTO audit_log (actor_id, action, entity_type, entity_id)
+        VALUES (${actorId}, 'problem_report.assignment', 'problem_report', ${reportId})
+      `;
+      return { kind: "updated" as const };
+    });
+    if (outcome.kind !== "updated") return outcome;
+    const report = await this.getProblemReport(reportId, null);
+    return report ? { kind: "updated", report } : { kind: "not_found" };
+  }
+
+  async linkProblemReportIncident(
+    reportId: string,
+    actorId: string,
+    incidentId: string,
+  ): Promise<ProblemReportMutationResult> {
+    const outcome = await this.sql.begin(async (transaction) => {
+      const reports = await transaction<{ device_id: string | null }[]>`
+        SELECT device_id
+        FROM problem_reports WHERE id = ${reportId} FOR UPDATE
+      `;
+      const report = reports[0];
+      if (!report) return { kind: "not_found" as const };
+      if (!report.device_id) return { kind: "incident_mismatch" as const };
+      const incidents = await transaction<{ id: string }[]>`
+        SELECT incident.id
+        FROM incidents incident
+        JOIN checks ch ON ch.id = incident.check_id
+        WHERE incident.id = ${incidentId}
+          AND ch.device_id = ${report.device_id}
+      `;
+      if (!incidents[0]) return { kind: "incident_mismatch" as const };
+      const linked = await transaction<{ incident_id: string }[]>`
+        INSERT INTO problem_report_incidents (report_id, incident_id, linked_by)
+        VALUES (${reportId}, ${incidentId}, ${actorId})
+        ON CONFLICT (report_id, incident_id) DO NOTHING
+        RETURNING incident_id
+      `;
+      if (!linked[0]) {
+        return { kind: "conflict" as const, reason: "already_linked" as const };
+      }
+      await transaction`
+        INSERT INTO problem_report_messages (report_id, author_id, body, internal)
+        VALUES (${reportId}, ${actorId}, ${`Linked monitoring incident ${incidentId}.`}, true)
+      `;
+      await transaction`
+        UPDATE problem_reports SET updated_at = now() WHERE id = ${reportId}
+      `;
+      await transaction`
+        INSERT INTO audit_log (actor_id, action, entity_type, entity_id)
+        VALUES (${actorId}, 'problem_report.link_incident', 'problem_report', ${reportId})
+      `;
+      return { kind: "updated" as const };
+    });
+    if (outcome.kind !== "updated") return outcome;
+    const report = await this.getProblemReport(reportId, null);
+    return report ? { kind: "updated", report } : { kind: "not_found" };
   }
 }
 

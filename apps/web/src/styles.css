@@ -434,6 +434,82 @@ a { color: inherit; text-decoration: none; }
 .timeline-event-content > small { color: #a0aab3; display: block; font-size: 8px; margin-top: 5px; }
 .timeline-empty { align-items: center; color: #9aa5af; display: flex; font-size: 9px; justify-content: center; min-height: 170px; text-align: center; }
 
+.report-heading-actions { align-items: center; display: flex; flex-wrap: wrap; gap: 8px; }
+.problem-report-filters { align-items: end; display: grid; gap: 8px; grid-template-columns: minmax(175px, 1fr) 145px auto; margin-bottom: 14px; }
+.problem-report-filters.is-staff { grid-template-columns: minmax(175px, 1fr) 145px 135px 145px auto; }
+.problem-report-filter { display: flex; flex-direction: column; gap: 5px; }
+.problem-report-filter > span { color: #82909d; font-size: 9px; font-weight: 600; }
+.problem-report-filter select { background: white; border: 1px solid #e1e7eb; border-radius: 7px; color: #526476; font: inherit; font-size: 10px; min-height: 36px; outline: none; padding: 0 9px; }
+.problem-report-filter select:focus, .problem-report-controls select:focus, .problem-report-link-form select:focus { border-color: #83b5a4; box-shadow: 0 0 0 3px rgb(58 146 117 / 9%); }
+.problem-report-result-count { color: #97a3ad; font-size: 10px; padding-bottom: 11px; text-align: right; white-space: nowrap; }
+.problem-reports-panel { min-height: 290px; padding: 7px 18px; }
+.problem-report-list { display: flex; flex-direction: column; }
+.problem-report-row { align-items: center; border-bottom: 1px solid #eef1f3; display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) auto 20px; min-height: 83px; padding: 13px 2px; }
+.problem-report-row:last-child { border-bottom: 0; }
+.problem-report-row:hover { background: #fbfcfd; }
+.problem-report-row-main { min-width: 0; }
+.problem-report-row-title { align-items: center; display: flex; flex-wrap: wrap; gap: 7px; }
+.problem-report-row-title > strong { color: #405365; font-size: 11px; font-weight: 650; overflow-wrap: anywhere; }
+.problem-report-reference { color: #8092a0; font-size: 8px; font-weight: 700; letter-spacing: .2px; }
+.problem-report-row-description, .problem-report-row-main > small { color: #84919d; display: block; font-size: 9px; margin-top: 5px; overflow-wrap: anywhere; }
+.problem-report-row-main > small { color: #a0aab3; font-size: 8px; }
+.problem-report-row-meta { align-items: flex-end; display: flex; flex-direction: column; gap: 6px; }
+.problem-report-row-arrow { color: #9aa6b0; justify-self: end; }
+.problem-report-state, .problem-report-sla, .problem-report-priority { align-items: center; border-radius: 20px; display: inline-flex; font-size: 8px; font-weight: 650; line-height: 1; padding: 5px 7px; white-space: nowrap; }
+.problem-report-state { background: #eef4fa; color: #6387a4; }
+.problem-report-state-open { background: #fbefee; color: #b5635c; }
+.problem-report-state-in_progress, .problem-report-state-assigned { background: #eef4fa; color: #6387a4; }
+.problem-report-state-waiting_reporter, .problem-report-state-awaiting_verification { background: #fbf5e9; color: #ad813b; }
+.problem-report-state-resolved { background: #edf7f2; color: #43886d; }
+.problem-report-priority { background: #f1f3f5; color: #6f7e8a; }
+.problem-report-priority-urgent { background: #fae9e7; color: #b44f47; }
+.problem-report-priority-high { background: #fbf1e5; color: #a56c31; }
+.problem-report-priority-normal { background: #eef4fa; color: #6387a4; }
+.problem-report-priority-low { background: #f1f3f5; color: #7a8791; }
+.problem-report-sla { background: #edf7f2; color: #43886d; }
+.problem-report-sla-overdue, .problem-report-sla-breached { background: #fae9e7; color: #b44f47; }
+.problem-report-detail-grid { align-items: start; display: grid; gap: 16px; grid-template-columns: minmax(0, 1.4fr) minmax(270px, .8fr); }
+.problem-report-detail-main, .problem-report-detail-side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.problem-report-description { color: #657789; font-size: 11px; line-height: 1.65; margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.problem-report-facts { border-top: 1px solid #eef1f3; display: grid; gap: 15px 18px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 22px; padding-top: 16px; }
+.problem-report-facts span, .problem-report-sla-fields > div > span { color: #99a4ae; display: block; font-size: 9px; }
+.problem-report-facts strong { color: #526477; display: block; font-size: 10px; font-weight: 600; margin-top: 5px; overflow-wrap: anywhere; }
+.problem-report-sla-panel .panel-heading { align-items: flex-start; }
+.problem-report-sla-fields { display: flex; flex-direction: column; gap: 15px; margin-top: 19px; }
+.problem-report-sla-fields > div { align-items: center; display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr) auto; }
+.problem-report-sla-fields > div > span { grid-column: 1 / -1; }
+.problem-report-sla-fields strong { color: #526477; font-size: 10px; font-weight: 600; }
+.problem-report-resolved-at { border-top: 1px solid #eef1f3; color: #8a98a4; font-size: 9px; margin: 16px 0 0; padding-top: 13px; }
+.problem-report-conversation-panel > .panel-heading { margin-bottom: 4px; }
+.problem-report-messages { display: flex; flex-direction: column; gap: 9px; list-style: none; margin: 15px 0 0; padding: 0; }
+.problem-report-message { background: #f7f9fa; border: 1px solid #edf0f2; border-radius: 9px; padding: 11px 12px; }
+.problem-report-message.is-internal { background: #fffaf2; border-color: #f2e6d2; }
+.problem-report-message-heading { align-items: center; display: flex; flex-wrap: wrap; gap: 7px; }
+.problem-report-message-heading > strong { color: #526477; font-size: 9px; }
+.problem-report-message-heading time { color: #9ba6b0; font-size: 8px; margin-left: auto; }
+.problem-report-message > p { color: #657789; font-size: 10px; line-height: 1.55; margin: 8px 0 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.internal-note-badge { align-items: center; background: #f7ecd7; border-radius: 20px; color: #9d7439; display: inline-flex; font-size: 7px; gap: 4px; padding: 4px 6px; }
+.problem-report-reply-form { border-top: 1px solid #eef1f3; display: flex; flex-direction: column; gap: 8px; margin-top: 16px; padding-top: 15px; }
+.problem-report-reply-form > label:not(.internal-note-toggle), .problem-report-controls > label, .problem-report-link-form > label { color: #526477; font-size: 9px; font-weight: 600; }
+.problem-report-reply-form textarea, .problem-report-create-form textarea { background: white; border: 1px solid #e1e7eb; border-radius: 7px; color: #526476; font: inherit; font-size: 10px; min-height: 76px; outline: none; padding: 9px; resize: vertical; width: 100%; }
+.problem-report-reply-form textarea:focus, .problem-report-create-form textarea:focus { border-color: #83b5a4; box-shadow: 0 0 0 3px rgb(58 146 117 / 9%); }
+.problem-report-reply-form .primary-button { align-self: flex-start; min-height: 34px; }
+.internal-note-toggle { align-items: center; color: #8f7855; display: flex; font-size: 8px; gap: 6px; }
+.internal-note-toggle input { accent-color: #a37b42; }
+.problem-report-no-messages, .problem-report-closed-note { color: #9aa5af; font-size: 9px; line-height: 1.5; margin: 14px 0; }
+.problem-report-closed-note { background: #f7f9fa; border-radius: 7px; padding: 10px; }
+.problem-report-controls { display: flex; flex-direction: column; gap: 12px; }
+.problem-report-controls > label, .problem-report-link-form { display: flex; flex-direction: column; gap: 6px; }
+.problem-report-controls select, .problem-report-link-form select { background: white; border: 1px solid #e1e7eb; border-radius: 7px; color: #526476; font: inherit; font-size: 9px; min-height: 34px; outline: none; padding: 0 8px; width: 100%; }
+.problem-report-link-form { border-top: 1px solid #eef1f3; margin-top: 3px; padding-top: 13px; }
+.problem-report-link-form .secondary-button { align-self: flex-start; min-height: 31px; }
+.problem-report-linked-incidents { list-style: none; margin: 0; padding: 0; }
+.problem-report-linked-incidents li + li { border-top: 1px solid #eef1f3; }
+.problem-report-linked-incidents a { display: flex; flex-direction: column; gap: 5px; padding: 12px 1px; }
+.problem-report-linked-incidents a > span { color: #526477; font-size: 9px; font-weight: 600; }
+.problem-report-linked-incidents small { color: #9aa5af; font-size: 8px; }
+.problem-report-create-form textarea { min-height: 90px; }
+
 .diagnostics-grid { display: grid; gap: 15px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .diagnostic-card { min-height: 166px; }
 .diagnostic-card-top { align-items: center; display: flex; justify-content: space-between; }
@@ -507,6 +583,9 @@ a { color: inherit; text-decoration: none; }
   .incident-filters { grid-template-columns: minmax(0, 1fr) repeat(3, minmax(110px, 135px)); }
   .incident-result-count { grid-column: 1 / -1; justify-self: end; padding-bottom: 0; }
   .incident-detail-grid { grid-template-columns: 1fr; }
+  .problem-report-filters.is-staff { grid-template-columns: minmax(0, 1fr) repeat(3, minmax(110px, 135px)); }
+  .problem-report-result-count { grid-column: 1 / -1; justify-self: end; padding-bottom: 0; }
+  .problem-report-detail-grid { grid-template-columns: 1fr; }
   .global-notice { padding-left: 22px; padding-right: 22px; }
 }
 @media (max-width: 560px) {
@@ -563,6 +642,13 @@ a { color: inherit; text-decoration: none; }
   .incident-row-arrow { grid-column: 3; grid-row: 1; margin-top: 7px; }
   .incident-summary-fields { gap: 14px 10px; }
   .incident-summary-fields strong { font-size: 9px; }
+  .report-heading-actions { align-self: flex-start; }
+  .problem-report-filters, .problem-report-filters.is-staff { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .problem-report-filters > .search-box { grid-column: 1 / -1; }
+  .problem-report-row { align-items: start; column-gap: 9px; grid-template-columns: minmax(0, 1fr) 17px; row-gap: 8px; }
+  .problem-report-row-meta { align-items: center; flex-direction: row; flex-wrap: wrap; grid-column: 1; grid-row: 2; }
+  .problem-report-row-arrow { grid-column: 2; grid-row: 1; margin-top: 5px; }
+  .problem-report-facts { gap: 13px 10px; }
   .device-overview-card, .latency-card { min-height: auto; }
   .check-row { align-items: flex-start; gap: 9px; position: relative; }
   .check-kind-icon { height: 31px; width: 31px; }

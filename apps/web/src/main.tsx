@@ -6,6 +6,7 @@ import {
   Navigate,
   Route,
   Routes,
+  useNavigate,
   useParams,
   useSearchParams,
 } from "react-router-dom";
@@ -27,9 +28,11 @@ import {
   Globe2,
   HardDrive,
   LayoutDashboard,
+  LockKeyhole,
   LoaderCircle,
   LogOut,
   Menu,
+  MessageSquareText,
   Network,
   Plus,
   RefreshCw,
@@ -131,6 +134,70 @@ interface IncidentEvent {
   createdAt: string;
 }
 
+type ProblemReportState =
+  | "open"
+  | "assigned"
+  | "in_progress"
+  | "waiting_reporter"
+  | "awaiting_verification"
+  | "resolved";
+
+interface ProblemReport {
+  id: string;
+  reference: string;
+  reporterId: string;
+  reporterUsername: string;
+  subject: string;
+  description: string;
+  categoryKey: string;
+  categoryLabel: string;
+  campusId: string;
+  campusName: string;
+  deviceId: string | null;
+  deviceName: string | null;
+  state: ProblemReportState;
+  priorityKey: string;
+  priorityLabel: string;
+  assignedTo: string | null;
+  assignedToUsername: string | null;
+  startedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  resolvedAt: string | null;
+  firstResponseAt: string | null;
+  responseDueAt: string;
+  resolutionDueAt: string;
+  responseSla: "met" | "breached" | "overdue" | "due";
+  resolutionSla: "met" | "breached" | "overdue" | "due";
+  slaState: "met" | "breached" | "overdue" | "on_track";
+}
+
+interface ProblemReportMessage {
+  id: string;
+  reportId: string;
+  authorId: string;
+  authorUsername: string;
+  body: string;
+  internal: boolean;
+  createdAt: string;
+}
+
+interface ProblemReportIncidentLink {
+  id: string;
+  status: IncidentStatus;
+  openedAt: string;
+  deviceId: string;
+  deviceName: string;
+}
+
+interface ProblemReportOptions {
+  categories: { key: string; label: string; defaultPriority: string }[];
+  priorities: { key: string; label: string; responseMinutes: number; resolutionHours: number }[];
+  campuses: { id: string; name: string }[];
+  devices: { id: string; campusId: string; campusName: string; name: string }[];
+  staff: { id: string; username: string; role: User["role"] }[];
+}
+
 interface Overview {
   totals: Record<Health, number>;
   activeIncidents: number;
@@ -209,6 +276,13 @@ async function api<T>(
   return (await response.json()) as T;
 }
 
+async function clearUserScopedQueries(queryClient: QueryClient): Promise<void> {
+  const isUserScoped = (query: { queryKey: readonly unknown[] }) =>
+    query.queryKey[0] !== "session" && query.queryKey[0] !== "readiness";
+  await queryClient.cancelQueries({ predicate: isUserScoped });
+  queryClient.removeQueries({ predicate: isUserScoped });
+}
+
 function formatTime(value: string | null): string {
   if (!value) return "No observations yet";
   const date = new Date(value);
@@ -268,6 +342,7 @@ function App() {
   const signOut = useMutation({
     mutationFn: () => api<{ status: string }>("/auth/logout", { method: "POST" }),
     onSettled: async () => {
+      await clearUserScopedQueries(queryClient);
       await queryClient.invalidateQueries({ queryKey: ["session"] });
     },
   });
@@ -429,7 +504,8 @@ function App() {
             <Route path="/devices/:deviceId" element={staff ? <DevicePage /> : <Navigate to="/overview" replace />} />
             <Route path="/incidents" element={staff ? <IncidentsPage /> : <Navigate to="/overview" replace />} />
             <Route path="/incidents/:incidentId" element={staff ? <IncidentDetailPage /> : <Navigate to="/overview" replace />} />
-            <Route path="/problem-reports" element={<PlaceholderPage title="Problem reports" icon={CircleHelp} />} />
+            <Route path="/problem-reports" element={<ProblemReportsPage staff={staff} userId={user.id} />} />
+            <Route path="/problem-reports/:reportId" element={<ProblemReportDetailPage staff={staff} userId={user.id} />} />
             <Route path="/reports" element={staff ? <PlaceholderPage title="Monitoring reports" icon={FileBarChart} /> : <Navigate to="/overview" replace />} />
             <Route path="/diagnostics" element={staff ? <DiagnosticsPage /> : <Navigate to="/overview" replace />} />
             <Route path="/settings" element={staff ? <PlaceholderPage title="Settings" icon={Settings} /> : <Navigate to="/overview" replace />} />
@@ -458,6 +534,7 @@ function LoginPage({ apiUnavailable }: { apiUnavailable: boolean }) {
         method: "POST",
         body: JSON.stringify({ username, password }),
       });
+      await clearUserScopedQueries(queryClient);
       await queryClient.invalidateQueries({ queryKey: ["session"] });
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not sign in");
@@ -1397,6 +1474,530 @@ function incidentEventLabel(eventType: string): string {
     resolved: "Incident manually resolved",
   };
   return labels[eventType] ?? eventType.replaceAll("_", " ");
+}
+
+const problemReportStateLabels: Record<ProblemReportState, string> = {
+  open: "Open",
+  assigned: "Assigned",
+  in_progress: "In progress",
+  waiting_reporter: "Waiting for reporter",
+  awaiting_verification: "Awaiting verification",
+  resolved: "Resolved",
+};
+
+function ProblemReportStatePill({ state }: { state: ProblemReportState }) {
+  return <span className={`problem-report-state problem-report-state-${state}`}>{problemReportStateLabels[state]}</span>;
+}
+
+function ProblemReportSlaPill({ state }: { state: ProblemReport["slaState"] }) {
+  const labels: Record<ProblemReport["slaState"], string> = {
+    on_track: "On track",
+    met: "Met",
+    overdue: "Overdue",
+    breached: "Breached",
+  };
+  return <span className={`problem-report-sla problem-report-sla-${state}`}>{labels[state]}</span>;
+}
+
+function ProblemReportsPage({ staff, userId }: { staff: boolean; userId: string }) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [createOpen, setCreateOpen] = useState(false);
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const queryString = searchParams.toString();
+  const reports = useQuery({
+    queryKey: ["problem-reports", userId, staff, queryString],
+    queryFn: () => api<{ reports: ProblemReport[] }>(
+      `/problem-reports${queryString ? `?${queryString}` : ""}`,
+    ),
+    refetchInterval: staff ? 15_000 : false,
+    retry: false,
+  });
+  const options = useQuery({
+    queryKey: ["problem-report-options", userId],
+    queryFn: () => api<ProblemReportOptions>("/problem-reports/options"),
+    retry: false,
+  });
+  const updateFilter = (key: string, value: string) => {
+    const next = new URLSearchParams(searchParams);
+    if (!value || value === "all") next.delete(key);
+    else next.set(key, value);
+    setSearchParams(next, { replace: true });
+  };
+  const state = searchParams.get("state") ?? "";
+  const priorityKey = searchParams.get("priorityKey") ?? "";
+  const assignment = searchParams.get("assignment") ?? "";
+  const query = searchParams.get("q") ?? "";
+
+  return (
+    <>
+      <PageHeading
+        eyebrow="SUPPORT"
+        title={staff ? "Problem reports" : "My reports"}
+        description={staff
+          ? "Review incoming network problems, coordinate responses and keep reporters informed."
+          : "Track your network problem reports and continue the conversation with support."}
+        action={(
+          <div className="report-heading-actions">
+            {staff && <button className="secondary-button" onClick={() => void reports.refetch()}><RefreshCw size={15} className={reports.isFetching ? "spin" : ""} /> Refresh</button>}
+            <button className="primary-button" onClick={() => setCreateOpen(true)}><Plus size={15} /> New report</button>
+          </div>
+        )}
+      />
+      <section className={staff ? "problem-report-filters is-staff" : "problem-report-filters"} aria-label="Problem report filters">
+        <label className="search-box">
+          <Search size={16} />
+          <input
+            type="search"
+            aria-label="Search problem reports"
+            placeholder={staff ? "Search reference, subject or reporter..." : "Search your reports..."}
+            value={query}
+            onChange={(event) => updateFilter("q", event.target.value)}
+          />
+        </label>
+        <label className="problem-report-filter">
+          <span>State</span>
+          <select aria-label="Report state" value={state} onChange={(event) => updateFilter("state", event.target.value)}>
+            <option value="">All reports</option>
+            <option value="active">Active</option>
+            {staff && <option value="overdue">SLA overdue</option>}
+            {Object.entries(problemReportStateLabels).map(([key, label]) => (
+              <option key={key} value={key}>{label}</option>
+            ))}
+          </select>
+        </label>
+        {staff && (
+          <>
+            <label className="problem-report-filter">
+              <span>Priority</span>
+              <select aria-label="Report priority" value={priorityKey} onChange={(event) => updateFilter("priorityKey", event.target.value)}>
+                <option value="">All priorities</option>
+                {(options.data?.priorities ?? []).map((priority) => (
+                  <option key={priority.key} value={priority.key}>{priority.label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="problem-report-filter">
+              <span>Assignment</span>
+              <select aria-label="Report assignment" value={assignment} onChange={(event) => updateFilter("assignment", event.target.value)}>
+                <option value="">Everyone</option>
+                <option value="mine">Assigned to me</option>
+                <option value="unassigned">Unassigned</option>
+              </select>
+            </label>
+          </>
+        )}
+        <span className="problem-report-result-count">
+          {reports.data?.reports.length ?? 0} reports
+        </span>
+      </section>
+      <section className="panel problem-reports-panel" aria-label={staff ? "Problem report queue" : "Your problem reports"}>
+        {reports.isLoading ? (
+          <div className="panel-loading"><LoaderCircle size={18} className="spin" /> Loading reports</div>
+        ) : reports.isError ? (
+          <LoadError onRetry={() => void reports.refetch()} />
+        ) : !reports.data?.reports.length ? (
+          <EmptyState
+            icon={CircleHelp}
+            title={query || state || priorityKey || assignment ? "No matching reports" : staff ? "No problem reports" : "You have no reports"}
+            description={staff
+              ? "New reports submitted by network users will appear here."
+              : "If you are experiencing a network problem, send a report and support can investigate it."}
+            action={!staff ? <button className="primary-button" onClick={() => setCreateOpen(true)}><Plus size={15} /> Report a problem</button> : undefined}
+          />
+        ) : (
+          <div className="problem-report-list">
+            {reports.data.reports.map((report) => (
+              <NavLink className="problem-report-row" to={`/problem-reports/${report.id}`} key={report.id}>
+                <div className="problem-report-row-main">
+                  <div className="problem-report-row-title">
+                    <span className="problem-report-reference">{report.reference}</span>
+                    <strong>{report.subject}</strong>
+                    <ProblemReportStatePill state={report.state} />
+                  </div>
+                  <span className="problem-report-row-description">
+                    {report.categoryLabel} · {report.campusName}{report.deviceName ? ` · ${report.deviceName}` : ""}
+                  </span>
+                  <small>
+                    {staff ? `Reported by ${report.reporterUsername}` : report.assignedToUsername ? `Assigned to ${report.assignedToUsername}` : "Support has not assigned this report yet"}
+                    {" · "}
+                    Updated {timeAgo(report.updatedAt)}
+                  </small>
+                </div>
+                <div className="problem-report-row-meta">
+                  <span className={`problem-report-priority problem-report-priority-${report.priorityKey}`}>{report.priorityLabel}</span>
+                  <ProblemReportSlaPill state={report.slaState} />
+                </div>
+                <ArrowRight className="problem-report-row-arrow" size={17} />
+              </NavLink>
+            ))}
+          </div>
+        )}
+      </section>
+      <p className="data-footnote"><ShieldCheck size={14} /> Reports are visible only to their reporter and authorized staff.</p>
+      {createOpen && options.data && (
+        <CreateProblemReportModal
+          options={options.data}
+          onClose={() => setCreateOpen(false)}
+          onCreated={async (report) => {
+            setCreateOpen(false);
+            await queryClient.invalidateQueries({ queryKey: ["problem-reports"] });
+            navigate(`/problem-reports/${report.id}`);
+          }}
+        />
+      )}
+      {createOpen && options.isLoading && (
+        <div className="modal-backdrop">
+          <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="new-report-loading">
+            <div className="panel-loading" id="new-report-loading"><LoaderCircle size={18} className="spin" /> Loading report options</div>
+          </section>
+        </div>
+      )}
+      {createOpen && options.isError && <p className="form-error" role="alert">Could not load report options. Refresh the page and try again.</p>}
+    </>
+  );
+}
+
+function CreateProblemReportModal({
+  options,
+  onClose,
+  onCreated,
+}: {
+  options: ProblemReportOptions;
+  onClose: () => void;
+  onCreated: (report: ProblemReport) => void;
+}) {
+  const [subject, setSubject] = useState("");
+  const [description, setDescription] = useState("");
+  const [categoryKey, setCategoryKey] = useState(options.categories[0]?.key ?? "");
+  const [campusId, setCampusId] = useState(options.campuses[0]?.id ?? "");
+  const [deviceId, setDeviceId] = useState("");
+  const [startedAt, setStartedAt] = useState("");
+  const [error, setError] = useState("");
+  const create = useMutation({
+    mutationFn: async () => api<{ report: ProblemReport }>("/problem-reports", {
+      method: "POST",
+      body: JSON.stringify({
+        subject,
+        description,
+        categoryKey,
+        campusId,
+        ...(deviceId ? { deviceId } : {}),
+        ...(startedAt ? { startedAt: new Date(startedAt).toISOString() } : {}),
+      }),
+    }),
+    onSuccess: ({ report }) => onCreated(report),
+    onError: (requestError) => setError(requestError instanceof Error ? requestError.message : "Could not submit this report"),
+  });
+  const category = options.categories.find(({ key }) => key === categoryKey);
+  const defaultPriority = options.priorities.find(({ key }) => key === category?.defaultPriority);
+  const campusDevices = options.devices.filter((device) => device.campusId === campusId);
+
+  return (
+    <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+      <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="problem-report-modal-title">
+        <div className="modal-heading">
+          <div><p className="eyebrow">SUPPORT</p><h2 id="problem-report-modal-title">Report a network problem</h2></div>
+          <button className="icon-button" aria-label="Close dialog" onClick={onClose}><X size={18} /></button>
+        </div>
+        <p className="modal-intro">Describe what happened and where. Support can compare your report with available monitoring evidence.</p>
+        <form className="modal-form problem-report-create-form" onSubmit={(event) => {
+          event.preventDefault();
+          setError("");
+          create.mutate();
+        }}>
+          <label htmlFor="problem-report-subject">Subject</label>
+          <input id="problem-report-subject" required maxLength={160} value={subject} onChange={(event) => setSubject(event.target.value)} placeholder="Short summary of the problem" />
+          <label htmlFor="problem-report-description">What happened?</label>
+          <textarea id="problem-report-description" required maxLength={4_000} rows={4} value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Include symptoms, affected services and what you have already tried." />
+          <div className="form-two-columns">
+            <div>
+              <label htmlFor="problem-report-category">Category</label>
+              <select id="problem-report-category" required value={categoryKey} onChange={(event) => setCategoryKey(event.target.value)}>
+                {options.categories.map((option) => <option key={option.key} value={option.key}>{option.label}</option>)}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="problem-report-campus">Campus</label>
+              <select id="problem-report-campus" required value={campusId} onChange={(event) => {
+                setCampusId(event.target.value);
+                setDeviceId("");
+              }}>
+                {options.campuses.map((campus) => <option key={campus.id} value={campus.id}>{campus.name}</option>)}
+              </select>
+            </div>
+          </div>
+          <div className="form-two-columns">
+            <div>
+              <label htmlFor="problem-report-device">Affected device <span>Optional</span></label>
+              <select id="problem-report-device" value={deviceId} onChange={(event) => setDeviceId(event.target.value)}>
+                <option value="">Not sure / not listed</option>
+                {campusDevices.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="problem-report-started">When did it start? <span>Optional</span></label>
+              <input id="problem-report-started" type="datetime-local" value={startedAt} onChange={(event) => setStartedAt(event.target.value)} />
+            </div>
+          </div>
+          {defaultPriority && <p className="field-help">Default priority: {defaultPriority.label} · response target {defaultPriority.responseMinutes} min · resolution target {defaultPriority.resolutionHours} hr</p>}
+          {error && <p className="form-error" role="alert">{error}</p>}
+          <div className="modal-actions">
+            <button type="button" className="secondary-button" onClick={onClose}>Cancel</button>
+            <button className="primary-button" type="submit" disabled={create.isPending || !options.campuses.length}>
+              {create.isPending ? <LoaderCircle size={15} className="spin" /> : <Plus size={15} />}
+              Submit report
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>
+  );
+}
+
+function ProblemReportDetailPage({ staff, userId }: { staff: boolean; userId: string }) {
+  const { reportId = "" } = useParams();
+  const queryClient = useQueryClient();
+  const [reply, setReply] = useState("");
+  const [internal, setInternal] = useState(false);
+  const [incidentToLink, setIncidentToLink] = useState("");
+  const reportQuery = useQuery({
+    queryKey: ["problem-report", userId, reportId],
+    queryFn: () => api<{ report: ProblemReport; incidents?: ProblemReportIncidentLink[] }>(`/problem-reports/${reportId}`),
+    enabled: Boolean(reportId),
+    refetchInterval: 15_000,
+    retry: false,
+  });
+  const messages = useQuery({
+    queryKey: ["problem-report-messages", userId, reportId],
+    queryFn: () => api<{ messages: ProblemReportMessage[] }>(`/problem-reports/${reportId}/messages`),
+    enabled: Boolean(reportId),
+    refetchInterval: 15_000,
+    retry: false,
+  });
+  const options = useQuery({
+    queryKey: ["problem-report-options", userId],
+    queryFn: () => api<ProblemReportOptions>("/problem-reports/options"),
+    enabled: staff,
+    retry: false,
+  });
+  const report = reportQuery.data?.report;
+  const linkedIncidents = reportQuery.data?.incidents ?? [];
+  const incidentOptions = useQuery({
+    queryKey: ["problem-report-device-incidents", userId, report?.deviceId],
+    queryFn: () => api<{ incidents: Incident[] }>(`/incidents?deviceId=${report?.deviceId}`),
+    enabled: staff && Boolean(report?.deviceId),
+    retry: false,
+  });
+  const refreshReport = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["problem-report", userId, reportId] }),
+      queryClient.invalidateQueries({ queryKey: ["problem-report-messages", userId, reportId] }),
+      queryClient.invalidateQueries({ queryKey: ["problem-reports"] }),
+    ]);
+  };
+  const update = useMutation({
+    mutationFn: async ({ path, method, body }: { path: string; method: string; body: unknown }) =>
+      api<{ report: ProblemReport }>(path, { method, body: JSON.stringify(body) }),
+    onSuccess: refreshReport,
+  });
+  const sendMessage = useMutation({
+    mutationFn: async () => api(`/problem-reports/${reportId}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ body: reply, ...(staff ? { internal } : {}) }),
+    }),
+    onSuccess: async () => {
+      setReply("");
+      setInternal(false);
+      await refreshReport();
+    },
+  });
+  const linkIncident = useMutation({
+    mutationFn: async () => api(`/problem-reports/${reportId}/incidents`, {
+      method: "POST",
+      body: JSON.stringify({ incidentId: incidentToLink }),
+    }),
+    onSuccess: async () => {
+      setIncidentToLink("");
+      await refreshReport();
+      await incidentOptions.refetch();
+    },
+  });
+
+  if (reportQuery.isLoading) {
+    return <div className="panel-loading"><LoaderCircle size={18} className="spin" /> Loading report</div>;
+  }
+  if (reportQuery.isError || !report) {
+    return (
+      <div className="not-found">
+        <div className="not-found-icon"><CircleHelp size={21} /></div>
+        <h1>Report unavailable</h1>
+        <p>This report may have been removed, or it belongs to another reporter.</p>
+        <NavLink className="secondary-button" to="/problem-reports"><ChevronLeft size={15} /> Back to reports</NavLink>
+      </div>
+    );
+  }
+  const stateTransitions: Record<ProblemReportState, ProblemReportState[]> = {
+    open: ["assigned", "in_progress", "waiting_reporter", "awaiting_verification", "resolved"],
+    assigned: ["in_progress", "waiting_reporter", "awaiting_verification", "resolved"],
+    in_progress: ["waiting_reporter", "awaiting_verification", "resolved"],
+    waiting_reporter: ["in_progress", "awaiting_verification", "resolved"],
+    awaiting_verification: ["in_progress", "resolved"],
+    resolved: ["open"],
+  };
+  const stateOptions = stateTransitions[report.state];
+  const linkedIds = new Set(linkedIncidents.map(({ id }) => id));
+  const availableIncidents = (incidentOptions.data?.incidents ?? []).filter(({ id }) => !linkedIds.has(id));
+
+  return (
+    <>
+      <div className="back-link-row"><NavLink to="/problem-reports"><ChevronLeft size={15} /> {staff ? "All reports" : "My reports"}</NavLink><span>/</span><span>{report.reference}</span></div>
+      <PageHeading
+        eyebrow={`${staff ? report.reporterUsername.toUpperCase() : "YOUR REPORT"} · ${report.categoryLabel.toUpperCase()}`}
+        title={report.subject}
+        description={`${report.reference} · ${report.campusName}${report.deviceName ? ` · ${report.deviceName}` : ""} · Submitted ${formatTime(report.createdAt)}`}
+        action={<ProblemReportStatePill state={report.state} />}
+      />
+      <div className="problem-report-detail-grid">
+        <div className="problem-report-detail-main">
+          <section className="panel problem-report-description-panel">
+            <div className="panel-heading"><div><h2>Report details</h2><p>Submitted by {report.reporterUsername}</p></div><span className={`problem-report-priority problem-report-priority-${report.priorityKey}`}>{report.priorityLabel} priority</span></div>
+            <p className="problem-report-description">{report.description}</p>
+            <div className="problem-report-facts">
+              <div><span>Category</span><strong>{report.categoryLabel}</strong></div>
+              <div><span>Campus</span><strong>{report.campusName}</strong></div>
+              <div><span>Affected device</span><strong>{report.deviceName ?? "Not specified"}</strong></div>
+              <div><span>Problem started</span><strong>{report.startedAt ? formatTime(report.startedAt) : "Not specified"}</strong></div>
+              <div><span>Assigned to</span><strong>{report.assignedToUsername ?? "Unassigned"}</strong></div>
+              <div><span>Last updated</span><strong>{formatTime(report.updatedAt)}</strong></div>
+            </div>
+          </section>
+          <section className="panel problem-report-conversation-panel">
+            <div className="panel-heading"><div><h2>Conversation</h2><p>{staff ? "Public replies and staff-only notes" : "Replies from support"}</p></div><MessageSquareText size={18} className="timeline-heading-icon" /></div>
+            {messages.isLoading ? (
+              <div className="panel-loading"><LoaderCircle size={18} className="spin" /> Loading conversation</div>
+            ) : messages.isError ? (
+              <LoadError onRetry={() => void messages.refetch()} />
+            ) : (
+              <>
+                {!messages.data?.messages.length ? (
+                  <div className="problem-report-no-messages">No replies have been added yet.</div>
+                ) : (
+                  <ol className="problem-report-messages">
+                    {messages.data.messages.map((message) => (
+                      <li className={message.internal ? "problem-report-message is-internal" : "problem-report-message"} key={message.id}>
+                        <div className="problem-report-message-heading">
+                          <strong>{message.authorUsername}</strong>
+                          {message.internal && <span className="internal-note-badge"><LockKeyhole size={11} /> Staff only</span>}
+                          <time dateTime={message.createdAt}>{formatTime(message.createdAt)}</time>
+                        </div>
+                        <p>{message.body}</p>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+                {report.state === "resolved" ? (
+                  <p className="problem-report-closed-note">This report is resolved. Ask support to reopen it if the problem returns.</p>
+                ) : (
+                  <form className="problem-report-reply-form" onSubmit={(event) => {
+                    event.preventDefault();
+                    sendMessage.mutate();
+                  }}>
+                    <label htmlFor="problem-report-reply">{staff && internal ? "Internal note" : "Reply"}</label>
+                    <textarea id="problem-report-reply" required maxLength={4_000} rows={3} value={reply} onChange={(event) => setReply(event.target.value)} placeholder={staff && internal ? "Visible only to staff..." : "Write a reply..."} />
+                    {staff && <label className="internal-note-toggle"><input type="checkbox" checked={internal} onChange={(event) => setInternal(event.target.checked)} /> Add as a staff-only internal note</label>}
+                    {sendMessage.isError && <p className="form-error" role="alert">{sendMessage.error.message}</p>}
+                    <button className="primary-button" type="submit" disabled={sendMessage.isPending}>
+                      {sendMessage.isPending ? <LoaderCircle size={15} className="spin" /> : <ArrowRight size={15} />}
+                      {internal ? "Add internal note" : "Send reply"}
+                    </button>
+                  </form>
+                )}
+              </>
+            )}
+          </section>
+        </div>
+        <aside className="problem-report-detail-side">
+          <section className="panel problem-report-sla-panel">
+            <div className="panel-heading"><div><h2>Service targets</h2><p>Measured from report submission</p></div><ProblemReportSlaPill state={report.slaState} /></div>
+            <div className="problem-report-sla-fields">
+              <div><span>First response</span><strong>{report.responseSla === "met" || report.responseSla === "breached" ? formatTime(report.firstResponseAt) : formatTime(report.responseDueAt)}</strong><ProblemReportSlaPill state={report.responseSla === "due" ? "on_track" : report.responseSla} /></div>
+              <div><span>Resolution target</span><strong>{report.resolvedAt ? formatTime(report.resolvedAt) : formatTime(report.resolutionDueAt)}</strong><ProblemReportSlaPill state={report.resolutionSla === "due" ? "on_track" : report.resolutionSla} /></div>
+            </div>
+            {report.resolvedAt && <p className="problem-report-resolved-at">Resolved {formatTime(report.resolvedAt)}</p>}
+          </section>
+          {staff && (
+            <section className="panel problem-report-controls-panel">
+              <div className="panel-heading"><div><h2>Queue actions</h2><p>Changes are recorded in the conversation</p></div><Settings size={17} className="timeline-heading-icon" /></div>
+              {options.data ? (
+                <div className="problem-report-controls">
+                  <label>Update state
+                    <select value="" onChange={(event) => event.target.value && update.mutate({ path: `/problem-reports/${report.id}/state`, method: "PATCH", body: { state: event.target.value } })}>
+                      <option value="">Choose next state</option>
+                      {stateOptions.map((nextState) => <option key={nextState} value={nextState}>{problemReportStateLabels[nextState]}</option>)}
+                    </select>
+                  </label>
+                  <label>Priority
+                    <select value={report.priorityKey} onChange={(event) => update.mutate({ path: `/problem-reports/${report.id}/priority`, method: "PATCH", body: { priorityKey: event.target.value } })}>
+                      {options.data.priorities.map((priority) => <option key={priority.key} value={priority.key}>{priority.label}</option>)}
+                    </select>
+                  </label>
+                  <label>Assigned to
+                    <select value={report.assignedTo ?? "unassigned"} onChange={(event) => update.mutate({ path: `/problem-reports/${report.id}/assignment`, method: "PUT", body: { assigneeId: event.target.value || "unassigned" } })}>
+                      <option value="unassigned">Unassigned</option>
+                      {options.data.staff.map((person) => <option key={person.id} value={person.id}>{person.username}</option>)}
+                    </select>
+                  </label>
+                  {report.deviceId && (
+                    <form className="problem-report-link-form" onSubmit={(event) => {
+                      event.preventDefault();
+                      linkIncident.mutate();
+                    }}>
+                      <label htmlFor="link-report-incident">Link monitoring incident</label>
+                      <select id="link-report-incident" value={incidentToLink} onChange={(event) => setIncidentToLink(event.target.value)}>
+                        <option value="">Select same-device incident</option>
+                        {availableIncidents.map((incident) => <option key={incident.id} value={incident.id}>{incident.status} · {formatTime(incident.openedAt)}</option>)}
+                      </select>
+                      <button className="secondary-button" type="submit" disabled={!incidentToLink || linkIncident.isPending}>
+                        {linkIncident.isPending ? <LoaderCircle size={14} className="spin" /> : <Plus size={14} />}
+                        Link incident
+                      </button>
+                    </form>
+                  )}
+                  {(update.isError || linkIncident.isError) && <p className="form-error" role="alert">{(update.error ?? linkIncident.error)?.message}</p>}
+                </div>
+              ) : options.isError ? (
+                <LoadError onRetry={() => void options.refetch()} />
+              ) : (
+                <div className="panel-loading"><LoaderCircle size={18} className="spin" /> Loading queue options</div>
+              )}
+            </section>
+          )}
+          {staff && (
+            <section className="panel problem-report-incidents-panel">
+              <div className="panel-heading"><div><h2>Monitoring links</h2><p>Related incidents on this device</p></div><TriangleAlert size={17} className="timeline-heading-icon" /></div>
+              {!report.deviceId ? (
+                <div className="timeline-empty">No device was selected for this report.</div>
+              ) : linkedIncidents.length ? (
+                <ul className="problem-report-linked-incidents">
+                  {linkedIncidents.map((incident) => (
+                    <li key={incident.id}>
+                      <NavLink to={`/incidents/${incident.id}`}>
+                        <span>{incident.deviceName} · {incident.status}</span>
+                        <small>Opened {formatTime(incident.openedAt)}</small>
+                      </NavLink>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="timeline-empty">No incident has been linked yet.</div>
+              )}
+            </section>
+          )}
+        </aside>
+      </div>
+    </>
+  );
 }
 
 function CheckKindIcon({ kind }: { kind: Check["kind"] }) {

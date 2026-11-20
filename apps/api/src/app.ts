@@ -10,6 +10,7 @@ import type {
   AppRepository,
   IncidentFilters,
   NewCheck,
+  ProblemReportFilters,
   SafeUser,
   UserRole,
 } from "./repository";
@@ -638,6 +639,357 @@ export function createApiApp(options: ApiOptions = {}) {
         body: t.Object({
           detail: t.Optional(t.String({ maxLength: 1_000 })),
         }),
+      },
+    )
+    .get("/api/v1/problem-reports/options", async ({ request, set }) => {
+      if (!repository) return unavailable;
+      const { user } = await authState(request);
+      if (!user) {
+        set.status = 401;
+        return { error: { code: "UNAUTHENTICATED", message: "Sign in to continue" } };
+      }
+      return await repository.problemReportOptions(Boolean(user && isStaffRole(user.role)));
+    })
+    .get(
+      "/api/v1/problem-reports",
+      async ({ query, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user) {
+          set.status = 401;
+          return { error: { code: "UNAUTHENTICATED", message: "Sign in to continue" } };
+        }
+        const staff = isStaffRole(user.role);
+        const filters: ProblemReportFilters = {
+          ...(query.state ? { state: query.state } : {}),
+          ...(query.q ? { query: query.q } : {}),
+          ...(query.priorityKey ? { priorityKey: query.priorityKey } : {}),
+          ...(staff && query.assignment ? { assignment: query.assignment } : {}),
+          ...(staff && query.assignment === "mine" ? { assigneeId: user.id } : {}),
+        };
+        return {
+          reports: await repository.listProblemReports(staff ? null : user.id, filters),
+        };
+      },
+      {
+        query: t.Object({
+          state: t.Optional(t.Union([
+            t.Literal("open"),
+            t.Literal("assigned"),
+            t.Literal("in_progress"),
+            t.Literal("waiting_reporter"),
+            t.Literal("awaiting_verification"),
+            t.Literal("resolved"),
+            t.Literal("active"),
+            t.Literal("overdue"),
+          ])),
+          q: t.Optional(t.String({ maxLength: 120 })),
+          priorityKey: t.Optional(t.String({ maxLength: 32 })),
+          assignment: t.Optional(t.Union([t.Literal("mine"), t.Literal("unassigned")])),
+        }),
+      },
+    )
+    .post(
+      "/api/v1/problem-reports",
+      async ({ body, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user) {
+          set.status = 401;
+          return { error: { code: "UNAUTHENTICATED", message: "Sign in to continue" } };
+        }
+        const startedAt = body.startedAt ? new Date(body.startedAt) : null;
+        if (startedAt && startedAt.getTime() > Date.now() + 5 * 60_000) {
+          set.status = 422;
+          return {
+            error: {
+              code: "REPORT_START_TIME_IN_FUTURE",
+              message: "The reported problem start time cannot be in the future",
+            },
+          };
+        }
+        const subject = body.subject.trim();
+        const description = body.description.trim();
+        if (!subject || !description) {
+          set.status = 422;
+          return {
+            error: {
+              code: "INVALID_REPORT_CONTENT",
+              message: "Enter a subject and describe the problem",
+            },
+          };
+        }
+        const result = await repository.createProblemReport({
+          reporterId: user.id,
+          subject,
+          description,
+          categoryKey: body.categoryKey,
+          campusId: body.campusId,
+          deviceId: body.deviceId ?? null,
+          startedAt,
+        });
+        if (result.kind !== "created") {
+          set.status = 422;
+          const errors = {
+            invalid_category: ["INVALID_REPORT_CATEGORY", "Select a valid report category"],
+            invalid_campus: ["INVALID_REPORT_CAMPUS", "Select a valid campus"],
+            invalid_device: ["INVALID_REPORT_DEVICE", "The selected device does not belong to that campus"],
+          } as const;
+          const [code, message] = errors[result.kind];
+          return { error: { code, message } };
+        }
+        set.status = 201;
+        return { report: result.report };
+      },
+      {
+        body: t.Object({
+          subject: t.String({ minLength: 1, maxLength: 160 }),
+          description: t.String({ minLength: 1, maxLength: 4_000 }),
+          categoryKey: t.String({ minLength: 1, maxLength: 64 }),
+          campusId: t.String({ format: "uuid" }),
+          deviceId: t.Optional(t.Union([t.String({ format: "uuid" }), t.Null()])),
+          startedAt: t.Optional(t.String({ format: "date-time" })),
+        }),
+      },
+    )
+    .get(
+      "/api/v1/problem-reports/:id",
+      async ({ params, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user) {
+          set.status = 401;
+          return { error: { code: "UNAUTHENTICATED", message: "Sign in to continue" } };
+        }
+        const staff = isStaffRole(user.role);
+        const report = await repository.getProblemReport(params.id, staff ? null : user.id);
+        if (!report) {
+          set.status = 404;
+          return { error: { code: "PROBLEM_REPORT_NOT_FOUND", message: "Problem report not found" } };
+        }
+        return {
+          report,
+          ...(staff ? { incidents: await repository.problemReportIncidents(params.id) } : {}),
+        };
+      },
+      { params: t.Object({ id: t.String({ format: "uuid" }) }) },
+    )
+    .get(
+      "/api/v1/problem-reports/:id/messages",
+      async ({ params, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user) {
+          set.status = 401;
+          return { error: { code: "UNAUTHENTICATED", message: "Sign in to continue" } };
+        }
+        const staff = isStaffRole(user.role);
+        const report = await repository.getProblemReport(params.id, staff ? null : user.id);
+        if (!report) {
+          set.status = 404;
+          return { error: { code: "PROBLEM_REPORT_NOT_FOUND", message: "Problem report not found" } };
+        }
+        return {
+          messages: await repository.problemReportMessages(params.id, staff),
+        };
+      },
+      { params: t.Object({ id: t.String({ format: "uuid" }) }) },
+    )
+    .post(
+      "/api/v1/problem-reports/:id/messages",
+      async ({ params, body, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user) {
+          set.status = 401;
+          return { error: { code: "UNAUTHENTICATED", message: "Sign in to continue" } };
+        }
+        const message = body.body.trim();
+        if (!message) {
+          set.status = 422;
+          return {
+            error: { code: "EMPTY_REPORT_MESSAGE", message: "Write a reply before sending" },
+          };
+        }
+        const staff = isStaffRole(user.role);
+        const result = await repository.addProblemReportMessage(
+          params.id,
+          user.id,
+          staff ? null : user.id,
+          message,
+          staff && (body.internal ?? false),
+        );
+        if (result.kind === "not_found" || result.kind === "forbidden") {
+          set.status = 404;
+          return { error: { code: "PROBLEM_REPORT_NOT_FOUND", message: "Problem report not found" } };
+        }
+        if (result.kind === "resolved") {
+          set.status = 409;
+          return { error: { code: "PROBLEM_REPORT_RESOLVED", message: "Reopen this report before replying" } };
+        }
+        set.status = 201;
+        return { status: "message_added" };
+      },
+      {
+        params: t.Object({ id: t.String({ format: "uuid" }) }),
+        body: t.Object({
+          body: t.String({ minLength: 1, maxLength: 4_000 }),
+          internal: t.Optional(t.Boolean()),
+        }),
+      },
+    )
+    .patch(
+      "/api/v1/problem-reports/:id/state",
+      async ({ params, body, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        const result = await repository.updateProblemReportState(
+          params.id,
+          user.id,
+          body.state,
+        );
+        if (result.kind === "not_found") {
+          set.status = 404;
+          return { error: { code: "PROBLEM_REPORT_NOT_FOUND", message: "Problem report not found" } };
+        }
+        if (result.kind === "conflict") {
+          set.status = 409;
+          return {
+            error: {
+              code: "PROBLEM_REPORT_STATE_CONFLICT",
+              message: result.reason === "missing_assignee"
+                ? "Assign a staff member before setting this report to assigned"
+                : "That report status transition is not allowed",
+            },
+          };
+        }
+        if (result.kind !== "updated") {
+          set.status = 500;
+          return { error: { code: "PROBLEM_REPORT_UPDATE_FAILED", message: "Could not update the report" } };
+        }
+        return { report: result.report };
+      },
+      {
+        params: t.Object({ id: t.String({ format: "uuid" }) }),
+        body: t.Object({
+          state: t.Union([
+            t.Literal("open"),
+            t.Literal("assigned"),
+            t.Literal("in_progress"),
+            t.Literal("waiting_reporter"),
+            t.Literal("awaiting_verification"),
+            t.Literal("resolved"),
+          ]),
+        }),
+      },
+    )
+    .patch(
+      "/api/v1/problem-reports/:id/priority",
+      async ({ params, body, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        const result = await repository.updateProblemReportPriority(
+          params.id,
+          user.id,
+          body.priorityKey,
+        );
+        if (result.kind === "not_found") {
+          set.status = 404;
+          return { error: { code: "PROBLEM_REPORT_NOT_FOUND", message: "Problem report not found" } };
+        }
+        if (result.kind === "invalid_priority") {
+          set.status = 422;
+          return { error: { code: "INVALID_REPORT_PRIORITY", message: "Select a valid priority" } };
+        }
+        if (result.kind !== "updated") {
+          set.status = 500;
+          return { error: { code: "PROBLEM_REPORT_UPDATE_FAILED", message: "Could not update the report" } };
+        }
+        return { report: result.report };
+      },
+      {
+        params: t.Object({ id: t.String({ format: "uuid" }) }),
+        body: t.Object({ priorityKey: t.String({ minLength: 1, maxLength: 32 }) }),
+      },
+    )
+    .put(
+      "/api/v1/problem-reports/:id/assignment",
+      async ({ params, body, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        const result = await repository.assignProblemReport(
+          params.id,
+          user.id,
+          body.assigneeId === "unassigned" ? null : body.assigneeId,
+        );
+        if (result.kind === "not_found") {
+          set.status = 404;
+          return { error: { code: "PROBLEM_REPORT_NOT_FOUND", message: "Problem report not found" } };
+        }
+        if (result.kind === "invalid_assignee") {
+          set.status = 422;
+          return { error: { code: "INVALID_REPORT_ASSIGNEE", message: "Select an active staff member" } };
+        }
+        if (result.kind !== "updated") {
+          set.status = 500;
+          return { error: { code: "PROBLEM_REPORT_UPDATE_FAILED", message: "Could not update the report" } };
+        }
+        return { report: result.report };
+      },
+      {
+        params: t.Object({ id: t.String({ format: "uuid" }) }),
+        body: t.Object({
+          assigneeId: t.Union([t.String({ format: "uuid" }), t.Literal("unassigned")]),
+        }),
+      },
+    )
+    .post(
+      "/api/v1/problem-reports/:id/incidents",
+      async ({ params, body, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        const result = await repository.linkProblemReportIncident(
+          params.id,
+          user.id,
+          body.incidentId,
+        );
+        if (result.kind === "not_found") {
+          set.status = 404;
+          return { error: { code: "PROBLEM_REPORT_NOT_FOUND", message: "Problem report not found" } };
+        }
+        if (result.kind === "incident_mismatch") {
+          set.status = 422;
+          return { error: { code: "INCIDENT_DEVICE_MISMATCH", message: "The incident must belong to this report's device" } };
+        }
+        if (result.kind === "conflict") {
+          set.status = 409;
+          return { error: { code: "INCIDENT_ALREADY_LINKED", message: "This incident is already linked" } };
+        }
+        if (result.kind !== "updated") {
+          set.status = 500;
+          return { error: { code: "PROBLEM_REPORT_UPDATE_FAILED", message: "Could not update the report" } };
+        }
+        return { report: result.report };
+      },
+      {
+        params: t.Object({ id: t.String({ format: "uuid" }) }),
+        body: t.Object({ incidentId: t.String({ format: "uuid" }) }),
       },
     );
 

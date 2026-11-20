@@ -17,6 +17,8 @@ if (testDatabaseUrl) {
 const integration = describe.skipIf(!testDatabaseUrl);
 const campusSlug = `integration-${randomUUID().slice(0, 8)}`;
 const username = `integration-${randomUUID().slice(0, 8)}`;
+const reporterUsername = `integration-reporter-${randomUUID().slice(0, 8)}`;
+const otherReporterUsername = `integration-other-${randomUUID().slice(0, 8)}`;
 const password = "integration-only-password-2026";
 const database = testDatabaseUrl ? createDatabase(testDatabaseUrl) : null;
 const repository = database ? new PostgresRepository(database) : null;
@@ -32,6 +34,42 @@ const app = repository
     })
   : null;
 
+async function loginHeaders(
+  target: ReturnType<typeof createApiApp>,
+  account: string,
+): Promise<Record<string, string>> {
+  const csrfResponse = await target.handle(new Request("http://localhost/api/v1/auth/csrf"));
+  const csrf = (await csrfResponse.json()) as { csrfToken: string };
+  const csrfCookieHeader = csrfResponse.headers
+    .getSetCookie()
+    .find((value) => value.startsWith("monitor_csrf="));
+  if (!csrfCookieHeader) throw new Error("CSRF cookie was not set");
+  const initialCsrfCookie = csrfCookieHeader.slice("monitor_csrf=".length).split(";")[0]!;
+  const login = await target.handle(
+    new Request("http://localhost/api/v1/auth/login", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        cookie: `monitor_csrf=${initialCsrfCookie}`,
+        "x-csrf-token": csrf.csrfToken,
+      },
+      body: JSON.stringify({ username: account, password }),
+    }),
+  );
+  if (login.status !== 200) throw new Error(`Could not sign in ${account}`);
+  const cookies = login.headers.getSetCookie();
+  const sessionCookie = cookies.find((value) => value.startsWith("monitor_session="));
+  const csrfAfterLogin = cookies.find((value) => value.startsWith("monitor_csrf="));
+  if (!sessionCookie || !csrfAfterLogin) throw new Error("Session cookies were not set");
+  const session = sessionCookie.slice("monitor_session=".length).split(";")[0]!;
+  const csrfToken = csrfAfterLogin.slice("monitor_csrf=".length).split(";")[0]!;
+  return {
+    "content-type": "application/json",
+    cookie: `monitor_session=${session}; monitor_csrf=${csrfToken}`,
+    "x-csrf-token": csrfToken,
+  };
+}
+
 integration("PostgreSQL-backed inventory and session integration", () => {
   beforeAll(async () => {
     if (!database) throw new Error("TEST_DATABASE_URL is required");
@@ -45,11 +83,34 @@ integration("PostgreSQL-backed inventory and session integration", () => {
       INSERT INTO users (id, username, password_hash, role)
       VALUES (${randomUUID()}, ${username}, ${passwordHash}, 'system_admin')
     `;
+    await database`
+      INSERT INTO users (id, username, password_hash, role)
+      VALUES
+        (${randomUUID()}, ${reporterUsername}, ${passwordHash}, 'reporter'),
+        (${randomUUID()}, ${otherReporterUsername}, ${passwordHash}, 'reporter')
+    `;
   });
 
   afterAll(async () => {
     if (!database) return;
     try {
+      await database`
+        DELETE FROM audit_log
+        WHERE entity_type = 'problem_report'
+          AND entity_id IN (
+            SELECT report.id
+            FROM problem_reports report
+            JOIN users reporter ON reporter.id = report.reporter_id
+            WHERE reporter.username IN (${reporterUsername}, ${otherReporterUsername})
+          )
+      `;
+      await database`
+        DELETE FROM problem_reports
+        WHERE reporter_id IN (
+          SELECT id FROM users
+          WHERE username IN (${reporterUsername}, ${otherReporterUsername})
+        )
+      `;
       await database`
         DELETE FROM audit_log
         WHERE entity_type = 'incident'
@@ -78,6 +139,9 @@ integration("PostgreSQL-backed inventory and session integration", () => {
       `;
       await database`DELETE FROM campuses WHERE slug = ${campusSlug}`;
       await database`DELETE FROM users WHERE username = ${username}`;
+      await database`
+        DELETE FROM users WHERE username IN (${reporterUsername}, ${otherReporterUsername})
+      `;
     } finally {
       await database.end();
     }
@@ -282,6 +346,191 @@ integration("PostgreSQL-backed inventory and session integration", () => {
     expect(await resolvedList.json()).toMatchObject({
       incidents: [{ id: incidentId, status: "resolved" }],
     });
+
+    const reporterHeaders = await loginHeaders(app!, reporterUsername);
+    const optionsResponse = await app!.handle(
+      new Request("http://localhost/api/v1/problem-reports/options", {
+        headers: reporterHeaders,
+      }),
+    );
+    expect(optionsResponse.status).toBe(200);
+    expect(await optionsResponse.json()).toMatchObject({ staff: [] });
+
+    const reportResponse = await app!.handle(
+      new Request("http://localhost/api/v1/problem-reports", {
+        method: "POST",
+        headers: reporterHeaders,
+        body: JSON.stringify({
+          subject: "Library Wi-Fi disconnects",
+          description: "The connection drops several times during class.",
+          categoryKey: "connectivity",
+          campusId: createdCampus.id,
+          deviceId: createdDevice.id,
+        }),
+      }),
+    );
+    await database!`SELECT setval('problem_report_reference_seq', 9999, true)`;
+    const overflowingReferenceResponse = await app!.handle(
+      new Request("http://localhost/api/v1/problem-reports", {
+        method: "POST",
+        headers: reporterHeaders,
+        body: JSON.stringify({
+          subject: "Second Wi-Fi report for sequence coverage",
+          description: "A second report verifies long reference sequence values.",
+          categoryKey: "other",
+          campusId: createdCampus.id,
+        }),
+      }),
+    );
+    expect(overflowingReferenceResponse.status).toBe(201);
+    const overflowingReference = (await overflowingReferenceResponse.json()) as {
+      report: { id: string; reference: string };
+    };
+    expect(overflowingReference.report.reference).toMatch(/^PR-\d{6}-10000$/);
+    expect(reportResponse.status).toBe(201);
+    const createdReport = (await reportResponse.json()) as {
+      report: { id: string; reference: string; state: string; priorityKey: string };
+    };
+    expect(createdReport.report).toMatchObject({
+      state: "open",
+      priorityKey: "high",
+    });
+    expect(createdReport.report.reference).toMatch(/^PR-\d{6}-\d{4,}$/);
+    const reportId = createdReport.report.id;
+    const defaultSla = await database!`
+      SELECT
+        extract(epoch FROM (response_due_at - created_at))::integer AS response_seconds,
+        extract(epoch FROM (resolution_due_at - created_at))::integer AS resolution_seconds
+      FROM problem_reports WHERE id = ${reportId}
+    `;
+    expect(defaultSla[0]).toMatchObject({
+      response_seconds: 3_600,
+      resolution_seconds: 28_800,
+    });
+
+    const otherReporterHeaders = await loginHeaders(app!, otherReporterUsername);
+    const privateReport = await app!.handle(
+      new Request(`http://localhost/api/v1/problem-reports/${reportId}`, {
+        headers: otherReporterHeaders,
+      }),
+    );
+    expect(privateReport.status).toBe(404);
+
+    const hiddenInternalNote = await app!.handle(
+      new Request(`http://localhost/api/v1/problem-reports/${reportId}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ body: "Check recent access-point failures.", internal: true }),
+      }),
+    );
+    expect(hiddenInternalNote.status).toBe(201);
+    const reporterTimeline = await app!.handle(
+      new Request(`http://localhost/api/v1/problem-reports/${reportId}/messages`, {
+        headers: reporterHeaders,
+      }),
+    );
+    expect(await reporterTimeline.json()).toMatchObject({ messages: [] });
+
+    const staffReply = await app!.handle(
+      new Request(`http://localhost/api/v1/problem-reports/${reportId}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ body: "We are investigating the access point." }),
+      }),
+    );
+    expect(staffReply.status).toBe(201);
+    const visibleTimeline = await app!.handle(
+      new Request(`http://localhost/api/v1/problem-reports/${reportId}/messages`, {
+        headers: reporterHeaders,
+      }),
+    );
+    expect(await visibleTimeline.json()).toMatchObject({
+      messages: [{ body: "We are investigating the access point.", internal: false }],
+    });
+    const staffTimeline = await app!.handle(
+      new Request(`http://localhost/api/v1/problem-reports/${reportId}/messages`, { headers }),
+    );
+    expect(await staffTimeline.json()).toMatchObject({
+      messages: [
+        { body: "Check recent access-point failures.", internal: true },
+        { body: "We are investigating the access point.", internal: false },
+      ],
+    });
+
+    const urgent = await app!.handle(
+      new Request(`http://localhost/api/v1/problem-reports/${reportId}/priority`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ priorityKey: "urgent" }),
+      }),
+    );
+    expect(urgent.status).toBe(200);
+    expect(await urgent.json()).toMatchObject({ report: { priorityKey: "urgent" } });
+    const urgentSla = await database!`
+      SELECT
+        extract(epoch FROM (response_due_at - created_at))::integer AS response_seconds,
+        extract(epoch FROM (resolution_due_at - created_at))::integer AS resolution_seconds
+      FROM problem_reports WHERE id = ${reportId}
+    `;
+    expect(urgentSla[0]).toMatchObject({
+      response_seconds: 1_800,
+      resolution_seconds: 14_400,
+    });
+
+    const adminUser = await database!<{ id: string }[]>`
+      SELECT id FROM users WHERE username = ${username}
+    `;
+    const assigned = await app!.handle(
+      new Request(`http://localhost/api/v1/problem-reports/${reportId}/assignment`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ assigneeId: adminUser[0]!.id }),
+      }),
+    );
+    expect(assigned.status).toBe(200);
+    expect(await assigned.json()).toMatchObject({
+      report: { state: "assigned", assignedToUsername: username },
+    });
+
+    const linked = await app!.handle(
+      new Request(`http://localhost/api/v1/problem-reports/${reportId}/incidents`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ incidentId }),
+      }),
+    );
+    expect(linked.status).toBe(200);
+    const staffReport = await app!.handle(
+      new Request(`http://localhost/api/v1/problem-reports/${reportId}`, { headers }),
+    );
+    expect(await staffReport.json()).toMatchObject({
+      incidents: [{ id: incidentId, status: "resolved", deviceName: "Fixture router" }],
+    });
+
+    const inProgress = await app!.handle(
+      new Request(`http://localhost/api/v1/problem-reports/${reportId}/state`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ state: "in_progress" }),
+      }),
+    );
+    expect(inProgress.status).toBe(200);
+    const resolvedReport = await app!.handle(
+      new Request(`http://localhost/api/v1/problem-reports/${reportId}/state`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ state: "resolved" }),
+      }),
+    );
+    expect(resolvedReport.status).toBe(200);
+    const blockedReply = await app!.handle(
+      new Request(`http://localhost/api/v1/problem-reports/${reportId}/messages`, {
+        method: "POST",
+        headers: reporterHeaders,
+        body: JSON.stringify({ body: "The problem is still happening." }),
+      }),
+    );
+    expect(blockedReply.status).toBe(409);
 
     const observations = await database!`
       SELECT count(*)::integer AS count
