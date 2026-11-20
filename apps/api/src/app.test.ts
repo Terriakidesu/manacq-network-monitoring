@@ -5,6 +5,10 @@ import type {
   Campus,
   CheckSummary,
   DeviceSummary,
+  IncidentEvent,
+  IncidentFilters,
+  IncidentMutationResult,
+  IncidentSummary,
   NewCheck,
   NewDevice,
   Overview,
@@ -30,6 +34,8 @@ class FakeRepository implements AppRepository {
   sessions = new Map<string, StoredSession>();
   campuses: Campus[] = [];
   devices: DeviceSummary[] = [];
+  incidents: IncidentSummary[] = [];
+  events: IncidentEvent[] = [];
 
   async ready() {
     return true;
@@ -149,6 +155,70 @@ class FakeRepository implements AppRepository {
       },
       generatedAt: new Date().toISOString(),
     };
+  }
+
+  async listIncidents(filters: IncidentFilters) {
+    return this.incidents.filter((incident) =>
+      (!filters.status || incident.status === filters.status) &&
+      (!filters.campusId || incident.campusId === filters.campusId) &&
+      (!filters.deviceId || incident.deviceId === filters.deviceId),
+    );
+  }
+
+  async getIncident(incidentId: string) {
+    return this.incidents.find((incident) => incident.id === incidentId) ?? null;
+  }
+
+  async incidentEvents(incidentId: string) {
+    return this.events.filter((event) => event.incidentId === incidentId);
+  }
+
+  async acknowledgeIncident(
+    incidentId: string,
+    actorId: string,
+  ): Promise<IncidentMutationResult> {
+    const incident = await this.getIncident(incidentId);
+    if (!incident) return { kind: "not_found" };
+    if (incident.status !== "open") {
+      return { kind: "conflict", currentStatus: incident.status };
+    }
+    const actor = [...this.users.values()].find((user) => user.id === actorId)?.username ?? actorId;
+    incident.status = "acknowledged";
+    incident.acknowledgedAt = new Date().toISOString();
+    incident.acknowledgedBy = actor;
+    this.events.push({
+      id: crypto.randomUUID(),
+      incidentId,
+      eventType: "acknowledged",
+      detail: "Incident acknowledged",
+      actor,
+      createdAt: new Date().toISOString(),
+    });
+    return { kind: "updated", incident };
+  }
+
+  async resolveIncident(
+    incidentId: string,
+    actorId: string,
+    detail: string | null,
+  ): Promise<IncidentMutationResult> {
+    const incident = await this.getIncident(incidentId);
+    if (!incident) return { kind: "not_found" };
+    if (incident.status === "resolved") {
+      return { kind: "conflict", currentStatus: incident.status };
+    }
+    const actor = [...this.users.values()].find((user) => user.id === actorId)?.username ?? actorId;
+    incident.status = "resolved";
+    incident.resolvedAt = new Date().toISOString();
+    this.events.push({
+      id: crypto.randomUUID(),
+      incidentId,
+      eventType: "resolved",
+      detail: detail?.trim() || "Incident manually resolved",
+      actor,
+      createdAt: new Date().toISOString(),
+    });
+    return { kind: "updated", incident };
   }
 }
 
@@ -314,5 +384,82 @@ describe("versioned API security and health", () => {
     expect(unknown.response.status).toBe(401);
     expect(incorrect.response.status).toBe(401);
     expect(await unknown.response.json()).toEqual(await incorrect.response.json());
+  });
+
+  test("staff can acknowledge and resolve incidents while reporters cannot", async () => {
+    startApp();
+    const incidentId = "85b96267-53a3-4c4b-bbec-c32be94d7abc";
+    repository.incidents.push({
+      id: incidentId,
+      checkId: crypto.randomUUID(),
+      checkKind: "tcp",
+      deviceId: crypto.randomUUID(),
+      deviceName: "Core switch",
+      deviceHostname: "switch.example.test",
+      campusId: crypto.randomUUID(),
+      campusName: "North Campus",
+      status: "open",
+      openedAt: new Date().toISOString(),
+      acknowledgedAt: null,
+      acknowledgedBy: null,
+      recoveredAt: null,
+      resolvedAt: null,
+      lastFailureAt: new Date().toISOString(),
+    });
+
+    const staff = await signIn();
+    const staffHeaders = {
+      cookie: `monitor_session=${staff.sessionCookie}; monitor_csrf=${staff.csrfCookie}`,
+      "x-csrf-token": staff.csrfCookie,
+    };
+    const incidents = await request("/api/v1/incidents?status=open", {
+      headers: staffHeaders,
+    });
+    expect(incidents.status).toBe(200);
+    expect(await incidents.json()).toMatchObject({
+      incidents: [{ id: incidentId, status: "open", deviceName: "Core switch" }],
+    });
+
+    const acknowledged = await request(`/api/v1/incidents/${incidentId}/acknowledge`, {
+      method: "POST",
+      headers: staffHeaders,
+    });
+    expect(acknowledged.status).toBe(200);
+    expect(await acknowledged.json()).toMatchObject({
+      incident: { id: incidentId, status: "acknowledged", acknowledgedBy: "admin" },
+    });
+
+    const resolved = await request(`/api/v1/incidents/${incidentId}/resolve`, {
+      method: "POST",
+      headers: staffHeaders,
+      body: JSON.stringify({ detail: "Link restored and verified" }),
+    });
+    expect(resolved.status).toBe(200);
+    expect(await resolved.json()).toMatchObject({
+      incident: { id: incidentId, status: "resolved" },
+    });
+    expect(repository.events.map(({ eventType, detail }) => ({ eventType, detail }))).toEqual([
+      { eventType: "acknowledged", detail: "Incident acknowledged" },
+      { eventType: "resolved", detail: "Link restored and verified" },
+    ]);
+
+    const repeatedResolve = await request(`/api/v1/incidents/${incidentId}/resolve`, {
+      method: "POST",
+      headers: staffHeaders,
+      body: JSON.stringify({}),
+    });
+    expect(repeatedResolve.status).toBe(409);
+
+    const reporter = await signIn("student");
+    const reporterHeaders = {
+      cookie: `monitor_session=${reporter.sessionCookie}; monitor_csrf=${reporter.csrfCookie}`,
+      "x-csrf-token": reporter.csrfCookie,
+    };
+    expect((await request("/api/v1/incidents", { headers: reporterHeaders })).status).toBe(403);
+    const reporterAction = await request(`/api/v1/incidents/${incidentId}/acknowledge`, {
+      method: "POST",
+      headers: reporterHeaders,
+    });
+    expect(reporterAction.status).toBe(403);
   });
 });

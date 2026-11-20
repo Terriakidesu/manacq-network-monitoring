@@ -51,6 +51,28 @@ integration("PostgreSQL-backed inventory and session integration", () => {
     if (!database) return;
     try {
       await database`
+        DELETE FROM audit_log
+        WHERE entity_type = 'incident'
+          AND entity_id IN (
+            SELECT i.id
+            FROM incidents i
+            JOIN checks ch ON ch.id = i.check_id
+            JOIN devices d ON d.id = ch.device_id
+            JOIN campuses cp ON cp.id = d.campus_id
+            WHERE cp.slug = ${campusSlug}
+          )
+      `;
+      await database`
+        DELETE FROM incidents
+        WHERE check_id IN (
+          SELECT ch.id
+          FROM checks ch
+          JOIN devices d ON d.id = ch.device_id
+          JOIN campuses cp ON cp.id = d.campus_id
+          WHERE cp.slug = ${campusSlug}
+        )
+      `;
+      await database`
         DELETE FROM devices
         WHERE campus_id IN (SELECT id FROM campuses WHERE slug = ${campusSlug})
       `;
@@ -69,7 +91,7 @@ integration("PostgreSQL-backed inventory and session integration", () => {
     expect(result.map(({ version }) => version)).toContain("001_initial.sql");
   });
 
-  test("login, campus/device/check creation, and duplicate run protection use PostgreSQL", async () => {
+  test("inventory, run protection, and incident lifecycle use PostgreSQL", async () => {
     const csrfResponse = await app!.handle(
       new Request("http://localhost/api/v1/auth/csrf"),
     );
@@ -172,6 +194,94 @@ integration("PostgreSQL-backed inventory and session integration", () => {
       }),
     );
     expect(duplicate.status).toBe(409);
+
+    const insertedIncidents = await database!<{ id: string }[]>`
+      INSERT INTO incidents (check_id, status, last_failure_at)
+      VALUES (${createdCheck.id}, 'open', now())
+      RETURNING id
+    `;
+    const incidentId = insertedIncidents[0]!.id;
+    await database!`
+      INSERT INTO incident_events (incident_id, event_type, detail)
+      VALUES (${incidentId}, 'failure_confirmed', 'Consecutive check failure threshold reached')
+    `;
+
+    const incidentList = await app!.handle(
+      new Request(
+        `http://localhost/api/v1/incidents?status=open&campusId=${createdCampus.id}`,
+        { headers },
+      ),
+    );
+    expect(incidentList.status).toBe(200);
+    expect(await incidentList.json()).toMatchObject({
+      incidents: [{ id: incidentId, deviceName: "Fixture router", status: "open" }],
+    });
+
+    const incidentEvents = await app!.handle(
+      new Request(`http://localhost/api/v1/incidents/${incidentId}/events`, { headers }),
+    );
+    expect(await incidentEvents.json()).toMatchObject({
+      events: [{ eventType: "failure_confirmed", detail: "Consecutive check failure threshold reached" }],
+    });
+
+    const acknowledged = await app!.handle(
+      new Request(`http://localhost/api/v1/incidents/${incidentId}/acknowledge`, {
+        method: "POST",
+        headers,
+      }),
+    );
+    expect(acknowledged.status).toBe(200);
+    expect(await acknowledged.json()).toMatchObject({
+      incident: { id: incidentId, status: "acknowledged", acknowledgedBy: username },
+    });
+
+    const repeatedAcknowledge = await app!.handle(
+      new Request(`http://localhost/api/v1/incidents/${incidentId}/acknowledge`, {
+        method: "POST",
+        headers,
+      }),
+    );
+    expect(repeatedAcknowledge.status).toBe(409);
+
+    const resolved = await app!.handle(
+      new Request(`http://localhost/api/v1/incidents/${incidentId}/resolve`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ detail: "Interface restored and verified" }),
+      }),
+    );
+    expect(resolved.status).toBe(200);
+    expect(await resolved.json()).toMatchObject({
+      incident: { id: incidentId, status: "resolved" },
+    });
+
+    const recordedEvents = await database!`
+      SELECT event_type, detail, actor_id
+      FROM incident_events
+      WHERE incident_id = ${incidentId}
+      ORDER BY created_at, id
+    `;
+    expect(recordedEvents.map((event) => event.event_type)).toEqual([
+      "failure_confirmed",
+      "acknowledged",
+      "resolved",
+    ]);
+    expect(recordedEvents.slice(1).every((event) => event.actor_id !== null)).toBe(true);
+    const auditEntries = await database!`
+      SELECT count(*)::integer AS count FROM audit_log
+      WHERE entity_type = 'incident' AND entity_id = ${incidentId}
+    `;
+    expect(auditEntries[0]?.count).toBe(2);
+
+    const resolvedList = await app!.handle(
+      new Request(
+        `http://localhost/api/v1/incidents?status=resolved&campusId=${createdCampus.id}`,
+        { headers },
+      ),
+    );
+    expect(await resolvedList.json()).toMatchObject({
+      incidents: [{ id: incidentId, status: "resolved" }],
+    });
 
     const observations = await database!`
       SELECT count(*)::integer AS count

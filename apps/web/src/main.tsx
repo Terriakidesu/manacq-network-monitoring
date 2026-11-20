@@ -7,6 +7,7 @@ import {
   Route,
   Routes,
   useParams,
+  useSearchParams,
 } from "react-router-dom";
 import {
   Activity,
@@ -57,6 +58,7 @@ interface User {
 }
 
 type Health = "healthy" | "degraded" | "failing" | "unknown";
+type IncidentStatus = "open" | "acknowledged" | "recovered" | "resolved";
 
 interface Device {
   id: string;
@@ -100,6 +102,33 @@ interface CheckRun {
   value: string | null;
   unit: string | null;
   detail: string | null;
+}
+
+interface Incident {
+  id: string;
+  checkId: string;
+  checkKind: Check["kind"];
+  deviceId: string;
+  deviceName: string;
+  deviceHostname: string;
+  campusId: string;
+  campusName: string;
+  status: IncidentStatus;
+  openedAt: string;
+  acknowledgedAt: string | null;
+  acknowledgedBy: string | null;
+  recoveredAt: string | null;
+  resolvedAt: string | null;
+  lastFailureAt: string;
+}
+
+interface IncidentEvent {
+  id: string;
+  incidentId: string;
+  eventType: string;
+  detail: string | null;
+  actor: string | null;
+  createdAt: string;
 }
 
 interface Overview {
@@ -398,7 +427,8 @@ function App() {
             <Route path="/overview" element={<OverviewPage staff={staff} />} />
             <Route path="/devices" element={staff ? <DevicesPage /> : <Navigate to="/overview" replace />} />
             <Route path="/devices/:deviceId" element={staff ? <DevicePage /> : <Navigate to="/overview" replace />} />
-            <Route path="/incidents" element={staff ? <PlaceholderPage title="Incidents" icon={TriangleAlert} /> : <Navigate to="/overview" replace />} />
+            <Route path="/incidents" element={staff ? <IncidentsPage /> : <Navigate to="/overview" replace />} />
+            <Route path="/incidents/:incidentId" element={staff ? <IncidentDetailPage /> : <Navigate to="/overview" replace />} />
             <Route path="/problem-reports" element={<PlaceholderPage title="Problem reports" icon={CircleHelp} />} />
             <Route path="/reports" element={staff ? <PlaceholderPage title="Monitoring reports" icon={FileBarChart} /> : <Navigate to="/overview" replace />} />
             <Route path="/diagnostics" element={staff ? <DiagnosticsPage /> : <Navigate to="/overview" replace />} />
@@ -1082,6 +1112,291 @@ function DevicePage() {
       }} />}
     </>
   );
+}
+
+const incidentStatusLabels: Record<IncidentStatus, string> = {
+  open: "Open",
+  acknowledged: "Acknowledged",
+  recovered: "Recovered",
+  resolved: "Resolved",
+};
+
+function IncidentStatusPill({ status }: { status: IncidentStatus }) {
+  return <span className={`incident-status incident-status-${status}`}>{incidentStatusLabels[status]}</span>;
+}
+
+function IncidentsPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const statusParam = searchParams.get("status");
+  const status: "all" | IncidentStatus =
+    statusParam === "open" ||
+    statusParam === "acknowledged" ||
+    statusParam === "recovered" ||
+    statusParam === "resolved"
+      ? statusParam
+      : "all";
+  const campusId = searchParams.get("campusId") ?? "all";
+  const deviceId = searchParams.get("deviceId") ?? "all";
+  const search = searchParams.get("q") ?? "";
+  const updateFilter = (key: string, value: string) => {
+    const next = new URLSearchParams(searchParams);
+    if (!value || value === "all") next.delete(key);
+    else next.set(key, value);
+    setSearchParams(next, { replace: true });
+  };
+  const incidents = useQuery({
+    queryKey: ["incidents"],
+    queryFn: () => api<{ incidents: Incident[] }>("/incidents"),
+    refetchInterval: 15_000,
+    retry: false,
+  });
+  const rows = incidents.data?.incidents ?? [];
+  const campuses = [...new Map(rows.map((incident) => [incident.campusId, incident.campusName])).entries()]
+    .sort((left, right) => left[1].localeCompare(right[1]));
+  const devices = [...new Map(rows.map((incident) => [
+    incident.deviceId,
+    `${incident.deviceName} · ${incident.campusName}`,
+  ])).entries()]
+    .sort((left, right) => left[1].localeCompare(right[1]));
+  const searchValue = search.trim().toLowerCase();
+  const visibleIncidents = rows.filter((incident) =>
+    (status === "all" || incident.status === status) &&
+    (campusId === "all" || incident.campusId === campusId) &&
+    (deviceId === "all" || incident.deviceId === deviceId) &&
+    (!searchValue || `${incident.deviceName} ${incident.deviceHostname} ${incident.campusName} ${incident.checkKind}`
+      .toLowerCase()
+      .includes(searchValue)),
+  );
+
+  return (
+    <>
+      <PageHeading
+        eyebrow="OPERATIONS"
+        title="Incidents"
+        description="Investigate confirmed monitoring failures, record ownership and close resolved work."
+        action={<button className="secondary-button" onClick={() => void incidents.refetch()}><RefreshCw size={15} className={incidents.isFetching ? "spin" : ""} /> Refresh</button>}
+      />
+      <section className="incident-filters" aria-label="Incident filters">
+        <label className="search-box">
+          <Search size={16} />
+          <input
+            type="search"
+            aria-label="Search incidents"
+            placeholder="Search device, campus or check..."
+            value={search}
+            onChange={(event) => updateFilter("q", event.target.value)}
+          />
+        </label>
+        <label className="incident-filter-select">
+          <span>State</span>
+          <select value={status} onChange={(event) => updateFilter("status", event.target.value)}>
+            <option value="all">All states</option>
+            <option value="open">Open</option>
+            <option value="acknowledged">Acknowledged</option>
+            <option value="recovered">Recovered</option>
+            <option value="resolved">Resolved</option>
+          </select>
+        </label>
+        <label className="incident-filter-select">
+          <span>Campus</span>
+          <select value={campusId} onChange={(event) => updateFilter("campusId", event.target.value)}>
+            <option value="all">All campuses</option>
+            {campuses.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select>
+        </label>
+        <label className="incident-filter-select">
+          <span>Device</span>
+          <select value={deviceId} onChange={(event) => updateFilter("deviceId", event.target.value)}>
+            <option value="all">All devices</option>
+            {devices.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select>
+        </label>
+        <span className="incident-result-count">{visibleIncidents.length} incidents</span>
+      </section>
+      <section className="panel incidents-panel" aria-label="Incident list">
+        {incidents.isLoading ? (
+          <div className="panel-loading"><LoaderCircle size={18} className="spin" /> Loading incidents</div>
+        ) : incidents.isError ? (
+          <LoadError onRetry={() => void incidents.refetch()} />
+        ) : visibleIncidents.length === 0 ? (
+          <EmptyState
+            icon={TriangleAlert}
+            title={rows.length === 0 ? "No incidents recorded" : "No matching incidents"}
+            description={rows.length === 0
+              ? "Confirmed failure thresholds will create incidents here. Missing or stale data alone does not open an incident."
+              : "Change the state, campus or search filters to see other incidents."}
+          />
+        ) : (
+          <div className="incident-list">
+            {visibleIncidents.map((incident) => (
+              <NavLink className="incident-row" to={`/incidents/${incident.id}`} key={incident.id}>
+                <div className={`incident-row-icon incident-row-icon-${incident.status}`}>
+                  {incident.status === "resolved" ? <Check size={17} /> : <TriangleAlert size={17} />}
+                </div>
+                <div className="incident-row-main">
+                  <div className="incident-row-title">
+                    <strong>{incident.deviceName}</strong>
+                    <IncidentStatusPill status={incident.status} />
+                  </div>
+                  <span>{incident.checkKind.toUpperCase()} check · {incident.deviceHostname}</span>
+                  <small>{incident.campusName}{incident.acknowledgedBy ? ` · Acknowledged by ${incident.acknowledgedBy}` : ""}</small>
+                </div>
+                <div className="incident-row-time">
+                  <strong>Last failure</strong>
+                  <span>{timeAgo(incident.lastFailureAt)}</span>
+                  <small>Opened {formatTime(incident.openedAt)}</small>
+                </div>
+                <ArrowRight className="incident-row-arrow" size={17} />
+              </NavLink>
+            ))}
+          </div>
+        )}
+      </section>
+      <p className="data-footnote"><ShieldCheck size={14} /> Incident changes are recorded with the acting staff member in the timeline and audit log.</p>
+    </>
+  );
+}
+
+function IncidentDetailPage() {
+  const { incidentId = "" } = useParams();
+  const [resolutionDetail, setResolutionDetail] = useState("");
+  const queryClient = useQueryClient();
+  const incident = useQuery({
+    queryKey: ["incident", incidentId],
+    queryFn: () => api<{ incident: Incident }>(`/incidents/${incidentId}`),
+    enabled: Boolean(incidentId),
+    refetchInterval: 15_000,
+    retry: false,
+  });
+  const events = useQuery({
+    queryKey: ["incident-events", incidentId],
+    queryFn: () => api<{ events: IncidentEvent[] }>(`/incidents/${incidentId}/events`),
+    enabled: Boolean(incidentId),
+    retry: false,
+  });
+  const action = useMutation({
+    mutationFn: async ({ kind, detail }: { kind: "acknowledge" | "resolve"; detail?: string }) =>
+      await api<{ incident: Incident }>(`/incidents/${incidentId}/${kind}`, {
+        method: "POST",
+        ...(kind === "resolve" ? { body: JSON.stringify({ detail }) } : {}),
+      }),
+    onSuccess: async () => {
+      setResolutionDetail("");
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["incident", incidentId] }),
+        queryClient.invalidateQueries({ queryKey: ["incident-events", incidentId] }),
+        queryClient.invalidateQueries({ queryKey: ["incidents"] }),
+        queryClient.invalidateQueries({ queryKey: ["overview"] }),
+      ]);
+    },
+  });
+
+  if (incident.isLoading) {
+    return <div className="panel-loading"><LoaderCircle size={18} className="spin" /> Loading incident</div>;
+  }
+  if (incident.isError || !incident.data?.incident) {
+    return (
+      <div className="not-found">
+        <div className="not-found-icon"><TriangleAlert size={21} /></div>
+        <h1>Incident unavailable</h1>
+        <p>This incident may have been removed, or the service could not load it.</p>
+        <NavLink className="secondary-button" to="/incidents"><ChevronLeft size={15} /> Back to incidents</NavLink>
+      </div>
+    );
+  }
+
+  const item = incident.data.incident;
+  const canResolve = item.status !== "resolved";
+  return (
+    <>
+      <div className="back-link-row"><NavLink to="/incidents"><ChevronLeft size={15} /> All incidents</NavLink><span>/</span><span>{item.campusName}</span></div>
+      <PageHeading
+        eyebrow={`${item.campusName.toUpperCase()} · ${item.checkKind.toUpperCase()} CHECK`}
+        title={item.deviceName}
+        description={`${item.deviceHostname} · Incident opened ${formatTime(item.openedAt)}`}
+        action={<IncidentStatusPill status={item.status} />}
+      />
+      <div className="incident-detail-grid">
+        <section className="panel incident-summary-panel">
+          <div className="panel-heading"><div><h2>Incident summary</h2><p>Confirmed monitoring failure and response state</p></div><div className="incident-summary-icon"><TriangleAlert size={18} /></div></div>
+          <div className="incident-summary-fields">
+            <div><span>Campus</span><strong>{item.campusName}</strong></div>
+            <div><span>Device</span><strong>{item.deviceName}</strong></div>
+            <div><span>Check</span><strong>{item.checkKind.toUpperCase()} · {item.deviceHostname}</strong></div>
+            <div><span>Opened</span><strong>{formatTime(item.openedAt)}</strong></div>
+            <div><span>Last failure</span><strong>{formatTime(item.lastFailureAt)}</strong></div>
+            <div><span>Acknowledged</span><strong>{item.acknowledgedBy ? `${item.acknowledgedBy} · ${formatTime(item.acknowledgedAt)}` : "Not acknowledged"}</strong></div>
+            {item.recoveredAt && <div><span>Recovered</span><strong>{formatTime(item.recoveredAt)}</strong></div>}
+            {item.resolvedAt && <div><span>Resolved</span><strong>{formatTime(item.resolvedAt)}</strong></div>}
+          </div>
+          {item.status === "open" && (
+            <button className="secondary-button incident-action-button" onClick={() => action.mutate({ kind: "acknowledge" })} disabled={action.isPending}>
+              {action.isPending ? <LoaderCircle size={15} className="spin" /> : <CheckCheck size={15} />}
+              Acknowledge incident
+            </button>
+          )}
+          {canResolve && (
+            <form className="resolve-incident-form" onSubmit={(event) => {
+              event.preventDefault();
+              action.mutate({ kind: "resolve", detail: resolutionDetail });
+            }}>
+              <label htmlFor="resolution-detail">Resolution note <span>Optional</span></label>
+              <textarea
+                id="resolution-detail"
+                maxLength={1_000}
+                rows={3}
+                value={resolutionDetail}
+                onChange={(event) => setResolutionDetail(event.target.value)}
+                placeholder="What was done to resolve this incident?"
+              />
+              <button className="primary-button" type="submit" disabled={action.isPending}>
+                {action.isPending ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />}
+                Resolve incident
+              </button>
+            </form>
+          )}
+          {action.isError && <p className="form-error incident-action-error" role="alert">{action.error.message}</p>}
+        </section>
+        <section className="panel incident-timeline-panel">
+          <div className="panel-heading"><div><h2>Incident timeline</h2><p>Automated and staff actions</p></div><Clock3 size={18} className="timeline-heading-icon" /></div>
+          {events.isLoading ? (
+            <div className="panel-loading"><LoaderCircle size={18} className="spin" /> Loading timeline</div>
+          ) : events.isError ? (
+            <LoadError onRetry={() => void events.refetch()} />
+          ) : !events.data?.events.length ? (
+            <div className="timeline-empty">No events have been recorded for this incident yet.</div>
+          ) : (
+            <ol className="incident-timeline">
+              {events.data.events.map((event) => (
+                <li key={event.id}>
+                  <span className={`timeline-event-dot timeline-dot-${event.eventType}`} aria-hidden="true" />
+                  <div className="timeline-event-content">
+                    <div className="timeline-event-heading">
+                      <strong>{incidentEventLabel(event.eventType)}</strong>
+                      <time dateTime={event.createdAt}>{formatTime(event.createdAt)}</time>
+                    </div>
+                    {event.detail && <p>{event.detail}</p>}
+                    <small>{event.actor ?? "Monitoring worker"}</small>
+                  </div>
+                </li>
+              ))}
+            </ol>
+          )}
+        </section>
+      </div>
+    </>
+  );
+}
+
+function incidentEventLabel(eventType: string): string {
+  const labels: Record<string, string> = {
+    failure_confirmed: "Failure threshold confirmed",
+    recovered: "Monitoring recovered",
+    auto_resolved: "Automatically resolved",
+    acknowledged: "Incident acknowledged",
+    resolved: "Incident manually resolved",
+  };
+  return labels[eventType] ?? eventType.replaceAll("_", " ");
 }
 
 function CheckKindIcon({ kind }: { kind: Check["kind"] }) {

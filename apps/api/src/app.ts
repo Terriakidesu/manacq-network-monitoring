@@ -6,7 +6,13 @@ import {
   type ProbeKind,
   type ProbePolicy,
 } from "../../../packages/probes/src";
-import type { AppRepository, NewCheck, SafeUser, UserRole } from "./repository";
+import type {
+  AppRepository,
+  IncidentFilters,
+  NewCheck,
+  SafeUser,
+  UserRole,
+} from "./repository";
 import { PostgresRepository } from "./repository";
 
 const SESSION_COOKIE = "monitor_session";
@@ -505,7 +511,135 @@ export function createApiApp(options: ApiOptions = {}) {
         return { error: { code: "CHECK_RUN_NOT_FOUND", message: "Check run not found" } };
       }
       return run;
-    });
+    })
+    .get(
+      "/api/v1/incidents",
+      async ({ query, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        const filters: IncidentFilters = {};
+        if (query.status) filters.status = query.status;
+        if (query.campusId) filters.campusId = query.campusId;
+        if (query.deviceId) filters.deviceId = query.deviceId;
+        return { incidents: await repository.listIncidents(filters) };
+      },
+      {
+        query: t.Object({
+          status: t.Optional(
+            t.Union([
+              t.Literal("open"),
+              t.Literal("acknowledged"),
+              t.Literal("recovered"),
+              t.Literal("resolved"),
+            ]),
+          ),
+          campusId: t.Optional(t.String({ format: "uuid" })),
+          deviceId: t.Optional(t.String({ format: "uuid" })),
+        }),
+      },
+    )
+    .get(
+      "/api/v1/incidents/:id",
+      async ({ params, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        const incident = await repository.getIncident(params.id);
+        if (!incident) {
+          set.status = 404;
+          return { error: { code: "INCIDENT_NOT_FOUND", message: "Incident not found" } };
+        }
+        return { incident };
+      },
+      { params: t.Object({ id: t.String({ format: "uuid" }) }) },
+    )
+    .get(
+      "/api/v1/incidents/:id/events",
+      async ({ params, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        if (!(await repository.getIncident(params.id))) {
+          set.status = 404;
+          return { error: { code: "INCIDENT_NOT_FOUND", message: "Incident not found" } };
+        }
+        return { events: await repository.incidentEvents(params.id) };
+      },
+      { params: t.Object({ id: t.String({ format: "uuid" }) }) },
+    )
+    .post(
+      "/api/v1/incidents/:id/acknowledge",
+      async ({ params, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        const outcome = await repository.acknowledgeIncident(params.id, user.id);
+        if (outcome.kind === "not_found") {
+          set.status = 404;
+          return { error: { code: "INCIDENT_NOT_FOUND", message: "Incident not found" } };
+        }
+        if (outcome.kind === "conflict") {
+          set.status = 409;
+          return {
+            error: {
+              code: "INCIDENT_STATE_CONFLICT",
+              message: `Only open incidents can be acknowledged (current state: ${outcome.currentStatus})`,
+            },
+          };
+        }
+        return { incident: outcome.incident };
+      },
+      { params: t.Object({ id: t.String({ format: "uuid" }) }) },
+    )
+    .post(
+      "/api/v1/incidents/:id/resolve",
+      async ({ params, body, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        const outcome = await repository.resolveIncident(
+          params.id,
+          user.id,
+          body.detail?.trim() || null,
+        );
+        if (outcome.kind === "not_found") {
+          set.status = 404;
+          return { error: { code: "INCIDENT_NOT_FOUND", message: "Incident not found" } };
+        }
+        if (outcome.kind === "conflict") {
+          set.status = 409;
+          return {
+            error: {
+              code: "INCIDENT_STATE_CONFLICT",
+              message: "This incident has already been resolved",
+            },
+          };
+        }
+        return { incident: outcome.incident };
+      },
+      {
+        params: t.Object({ id: t.String({ format: "uuid" }) }),
+        body: t.Object({
+          detail: t.Optional(t.String({ maxLength: 1_000 })),
+        }),
+      },
+    );
 
   if (database) {
     app.onStop(async () => await database.end());

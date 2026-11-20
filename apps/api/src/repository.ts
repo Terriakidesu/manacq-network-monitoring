@@ -94,6 +94,46 @@ export interface Overview {
   generatedAt: string;
 }
 
+export type IncidentStatus = "open" | "acknowledged" | "recovered" | "resolved";
+
+export interface IncidentFilters {
+  status?: IncidentStatus;
+  campusId?: string;
+  deviceId?: string;
+}
+
+export interface IncidentSummary {
+  id: string;
+  checkId: string;
+  checkKind: CheckSummary["kind"];
+  deviceId: string;
+  deviceName: string;
+  deviceHostname: string;
+  campusId: string;
+  campusName: string;
+  status: IncidentStatus;
+  openedAt: string;
+  acknowledgedAt: string | null;
+  acknowledgedBy: string | null;
+  recoveredAt: string | null;
+  resolvedAt: string | null;
+  lastFailureAt: string;
+}
+
+export interface IncidentEvent {
+  id: string;
+  incidentId: string;
+  eventType: string;
+  detail: string | null;
+  actor: string | null;
+  createdAt: string;
+}
+
+export type IncidentMutationResult =
+  | { kind: "updated"; incident: IncidentSummary }
+  | { kind: "not_found" }
+  | { kind: "conflict"; currentStatus: IncidentStatus };
+
 export interface AppRepository {
   ready(): Promise<boolean>;
   userByUsername(username: string): Promise<(SafeUser & { passwordHash: string }) | null>;
@@ -110,6 +150,15 @@ export interface AppRepository {
   enqueueManualRun(checkId: string, userId: string): Promise<RunSummary | null>;
   getRun(runId: string): Promise<RunSummary | null>;
   overview(): Promise<Overview>;
+  listIncidents(filters: IncidentFilters): Promise<IncidentSummary[]>;
+  getIncident(incidentId: string): Promise<IncidentSummary | null>;
+  incidentEvents(incidentId: string): Promise<IncidentEvent[]>;
+  acknowledgeIncident(incidentId: string, actorId: string): Promise<IncidentMutationResult>;
+  resolveIncident(
+    incidentId: string,
+    actorId: string,
+    detail: string | null,
+  ): Promise<IncidentMutationResult>;
 }
 
 interface DeviceRow {
@@ -139,6 +188,53 @@ interface CheckRow {
   value_text: string | null;
   unit: string | null;
   detail: string | null;
+}
+
+interface IncidentRow {
+  id: string;
+  check_id: string;
+  check_kind: CheckSummary["kind"];
+  device_id: string;
+  device_name: string;
+  device_hostname: string;
+  campus_id: string;
+  campus_name: string;
+  status: IncidentStatus;
+  opened_at: Date;
+  acknowledged_at: Date | null;
+  acknowledged_by: string | null;
+  recovered_at: Date | null;
+  resolved_at: Date | null;
+  last_failure_at: Date;
+}
+
+interface IncidentEventRow {
+  id: string;
+  incident_id: string;
+  event_type: string;
+  detail: string | null;
+  actor: string | null;
+  created_at: Date;
+}
+
+function mapIncident(row: IncidentRow): IncidentSummary {
+  return {
+    id: row.id,
+    checkId: row.check_id,
+    checkKind: row.check_kind,
+    deviceId: row.device_id,
+    deviceName: row.device_name,
+    deviceHostname: row.device_hostname,
+    campusId: row.campus_id,
+    campusName: row.campus_name,
+    status: row.status,
+    openedAt: row.opened_at.toISOString(),
+    acknowledgedAt: row.acknowledged_at?.toISOString() ?? null,
+    acknowledgedBy: row.acknowledged_by,
+    recoveredAt: row.recovered_at?.toISOString() ?? null,
+    resolvedAt: row.resolved_at?.toISOString() ?? null,
+    lastFailureAt: row.last_failure_at.toISOString(),
+  };
 }
 
 function mapDevice(row: DeviceRow, now = new Date()): DeviceSummary {
@@ -418,6 +514,139 @@ export class PostgresRepository implements AppRepository {
       },
       generatedAt: new Date().toISOString(),
     };
+  }
+
+  async listIncidents(filters: IncidentFilters): Promise<IncidentSummary[]> {
+    const status = filters.status ?? null;
+    const campusId = filters.campusId ?? null;
+    const deviceId = filters.deviceId ?? null;
+    const rows = await this.sql<IncidentRow[]>`
+      SELECT i.id, i.check_id, ch.kind AS check_kind,
+        d.id AS device_id, d.name AS device_name, d.hostname AS device_hostname,
+        cp.id AS campus_id, cp.name AS campus_name, i.status, i.opened_at,
+        i.acknowledged_at, acknowledged_user.username AS acknowledged_by,
+        i.recovered_at, i.resolved_at, i.last_failure_at
+      FROM incidents i
+      JOIN checks ch ON ch.id = i.check_id
+      JOIN devices d ON d.id = ch.device_id
+      JOIN campuses cp ON cp.id = d.campus_id
+      LEFT JOIN users acknowledged_user ON acknowledged_user.id = i.acknowledged_by
+      WHERE (${status}::text IS NULL OR i.status = ${status})
+        AND (${campusId}::uuid IS NULL OR cp.id = ${campusId})
+        AND (${deviceId}::uuid IS NULL OR d.id = ${deviceId})
+      ORDER BY CASE i.status
+        WHEN 'open' THEN 0
+        WHEN 'acknowledged' THEN 1
+        WHEN 'recovered' THEN 2
+        ELSE 3
+      END, i.last_failure_at DESC
+      LIMIT 200
+    `;
+    return rows.map(mapIncident);
+  }
+
+  async getIncident(incidentId: string): Promise<IncidentSummary | null> {
+    const rows = await this.sql<IncidentRow[]>`
+      SELECT i.id, i.check_id, ch.kind AS check_kind,
+        d.id AS device_id, d.name AS device_name, d.hostname AS device_hostname,
+        cp.id AS campus_id, cp.name AS campus_name, i.status, i.opened_at,
+        i.acknowledged_at, acknowledged_user.username AS acknowledged_by,
+        i.recovered_at, i.resolved_at, i.last_failure_at
+      FROM incidents i
+      JOIN checks ch ON ch.id = i.check_id
+      JOIN devices d ON d.id = ch.device_id
+      JOIN campuses cp ON cp.id = d.campus_id
+      LEFT JOIN users acknowledged_user ON acknowledged_user.id = i.acknowledged_by
+      WHERE i.id = ${incidentId}
+    `;
+    return rows[0] ? mapIncident(rows[0]) : null;
+  }
+
+  async incidentEvents(incidentId: string): Promise<IncidentEvent[]> {
+    const rows = await this.sql<IncidentEventRow[]>`
+      SELECT e.id, e.incident_id, e.event_type, e.detail,
+        u.username AS actor, e.created_at
+      FROM incident_events e
+      LEFT JOIN users u ON u.id = e.actor_id
+      WHERE e.incident_id = ${incidentId}
+      ORDER BY e.created_at, e.id
+    `;
+    return rows.map((row) => ({
+      id: row.id,
+      incidentId: row.incident_id,
+      eventType: row.event_type,
+      detail: row.detail,
+      actor: row.actor,
+      createdAt: row.created_at.toISOString(),
+    }));
+  }
+
+  acknowledgeIncident(incidentId: string, actorId: string) {
+    return this.transitionIncident(
+      incidentId,
+      actorId,
+      "acknowledge",
+      "Incident acknowledged",
+    );
+  }
+
+  resolveIncident(incidentId: string, actorId: string, detail: string | null) {
+    return this.transitionIncident(
+      incidentId,
+      actorId,
+      "resolve",
+      detail?.trim() || "Incident manually resolved",
+    );
+  }
+
+  private async transitionIncident(
+    incidentId: string,
+    actorId: string,
+    action: "acknowledge" | "resolve",
+    detail: string,
+  ): Promise<IncidentMutationResult> {
+    const outcome = await this.sql.begin(async (transaction) => {
+      const rows = await transaction<{ status: IncidentStatus }[]>`
+        SELECT status FROM incidents WHERE id = ${incidentId} FOR UPDATE
+      `;
+      const current = rows[0];
+      if (!current) return { kind: "not_found" as const };
+
+      if (
+        (action === "acknowledge" && current.status !== "open") ||
+        (action === "resolve" && current.status === "resolved")
+      ) {
+        return { kind: "conflict" as const, currentStatus: current.status };
+      }
+
+      if (action === "acknowledge") {
+        await transaction`
+          UPDATE incidents
+          SET status = 'acknowledged', acknowledged_at = now(), acknowledged_by = ${actorId}
+          WHERE id = ${incidentId}
+        `;
+      } else {
+        await transaction`
+          UPDATE incidents SET status = 'resolved', resolved_at = now()
+          WHERE id = ${incidentId}
+        `;
+      }
+
+      const eventType = action === "acknowledge" ? "acknowledged" : "resolved";
+      await transaction`
+        INSERT INTO incident_events (incident_id, actor_id, event_type, detail)
+        VALUES (${incidentId}, ${actorId}, ${eventType}, ${detail})
+      `;
+      await transaction`
+        INSERT INTO audit_log (actor_id, action, entity_type, entity_id)
+        VALUES (${actorId}, ${`incident.${action}`}, 'incident', ${incidentId})
+      `;
+      return { kind: "updated" as const };
+    });
+
+    if (outcome.kind !== "updated") return outcome;
+    const incident = await this.getIncident(incidentId);
+    return incident ? { kind: "updated", incident } : { kind: "not_found" };
   }
 }
 
