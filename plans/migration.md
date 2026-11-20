@@ -552,14 +552,16 @@ API conventions:
 | **6. Problem reporting** | Student flow, queue, messages, assignment, evidence and SLA behavior | Ownership/privacy and lifecycle tests pass |
 | **7. Analytics and exports** | Defined report calculations, filters, CSV and print views | Report totals match independently verified SQL |
 | **8. Import and hardening** | Legacy importer, rehearsals, security tests, retention and load tests | Counts, relationships and representative history verified |
-| **9. Deployment and pilot** | Service definitions, backups, restore procedure and pilot instance | Sustained real monitoring and successful recovery tests |
-| **10. Cutover** | Final import, traffic switch and operational verification | Signed-off acceptance checklist |
+| **9. Deployment and pilot (out of scope)** | Service definitions, production backups and real-equipment pilot | Not applicable to this proof of concept |
+| **10. Cutover (out of scope)** | Final import, traffic switch and operational verification | Not applicable; no deployment or cutover will occur |
 
 Build vertical slices: API, database, worker behavior and UI together. Avoid implementing the entire backend before validating that the frontend and real probes work with it.
 
 Phase 8's legacy-import deliverable is waived for the current scope because no retained legacy data exists. The remaining hardening gates still apply; load-test targets must be supplied from the expected fleet and retention policy rather than guessed.
 
 The analytics load harness accepts an explicit workload, requires a disposable `TEST_DATABASE_URL`, and removes its synthetic fixture on completion. Its output is a measurement, not a capacity acceptance threshold.
+
+Owner scope clarification: this application is a proof of concept and will not be deployed. Service packaging, real-equipment pilots, production backup automation, and cutover are intentionally out of scope. Continue using only controlled probe fixtures and disposable databases.
 
 ---
 
@@ -676,10 +678,10 @@ The migration is complete when:
 - [ ] Students can submit reports without exposing other users’ data.
 - [ ] Staff can investigate reports using actual monitoring evidence.
 - [ ] Monitoring reports and exports match documented calculations.
-- [ ] Existing passwords and selected historical data migrate successfully.
-- [ ] API and worker run reliably as services on the target OS.
+- [ ] Existing passwords and selected historical data migrate successfully. (Not applicable: no retained legacy data.)
+- [ ] API and worker run reliably as services on the target OS. (Out of scope: proof of concept only.)
 - [ ] Security, integration and browser tests pass.
-- [ ] Backup restoration and rollback procedures are verified.
+- [ ] Backup restoration and rollback procedures are verified. (Disposable restore rehearsal completed; production rollback is out of scope.)
 - [ ] Setup, deployment and operations documentation matches the new stack.
 
 **Recommended first milestone:** in the new directory, prove **existing password verification + PostgreSQL access + all four probe types**, then build one complete device-monitoring flow. That validates the riskiest assumptions before committing to the full rebuild.

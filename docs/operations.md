@@ -29,6 +29,6 @@ The restore target service must point to the newly created database. Validate th
 
 On 2026-11-20, a custom-format archive of `manacq_network_monitoring_test` was restored into a newly created disposable `_test` database. User, campus, device, check, run, observation, incident, problem-report and message counts matched, and the application migration command reported the restored schema up to date. This verifies the local PostgreSQL 18.3 backup/restore path only; it is not a production backup or recovery-time test.
 
-## Deployment boundary
+## Proof-of-concept boundary
 
-No production service was installed and no traffic was switched. Service definitions and a pilot require an approved target OS/service manager, database location, secrets source, probe allowlist, and expected workload. Pilot probes against real equipment require separate authorization. Keep the legacy application and database intact.
+This project is a proof of concept and will not be deployed. Do not install production services, pilot against real equipment, automate production backups, or switch traffic as part of this work. Keep all probes on controlled fixtures and all database rehearsal work on disposable databases. The legacy application and database remain untouched.
