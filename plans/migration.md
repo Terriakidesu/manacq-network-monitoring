@@ -551,7 +551,7 @@ API conventions:
 | **5. Incidents and dashboard** | Threshold rules, dedupe, timelines, summaries and charts | Domain tests and dashboard/query agreement |
 | **6. Problem reporting** | Student flow, queue, messages, assignment, evidence and SLA behavior | Ownership/privacy and lifecycle tests pass |
 | **7. Analytics and exports** | Defined report calculations, filters, CSV and print views | Report totals match independently verified SQL |
-| **8. Import and hardening** | Legacy importer, rehearsals, security tests, retention and load tests | Counts, relationships and representative history verified |
+| **8. Data disposition and hardening** | No-import decision, security tests, observation retention, disposable restore/load rehearsals | No legacy/production access; local hardening checks pass; capacity target deferred until workload is defined |
 | **9. Deployment and pilot (out of scope)** | Service definitions, production backups and real-equipment pilot | Not applicable to this proof of concept |
 | **10. Cutover (out of scope)** | Final import, traffic switch and operational verification | Not applicable; no deployment or cutover will occur |
 
@@ -682,7 +682,7 @@ The migration is complete when:
 - [ ] API and worker run reliably as services on the target OS. (Out of scope: proof of concept only.)
 - [ ] Security, integration and browser tests pass.
 - [ ] Backup restoration and rollback procedures are verified. (Disposable restore rehearsal completed; production rollback is out of scope.)
-- [ ] Setup, deployment and operations documentation matches the new stack.
+- [ ] Setup and operations documentation matches the proof-of-concept scope.
 
 **Recommended first milestone:** in the new directory, prove **existing password verification + PostgreSQL access + all four probe types**, then build one complete device-monitoring flow. That validates the riskiest assumptions before committing to the full rebuild.
 
