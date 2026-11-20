@@ -238,6 +238,10 @@ The import tool must:
 
 Do not copy the Goose migration-history table. The new database gets its own migration history.
 
+### Observation retention tooling
+
+Do not choose a retention period until expected history and reporting needs are approved. The current maintenance command takes an explicit UTC cutoff, previews by default, and requires both `--apply` and confirmation of the exact target database name to delete. Deletes run in bounded batches and remove observation rows only; check runs, incidents, reports, and audit records are retained. No automatic retention schedule is configured.
+
 ---
 
 ## 5. Authentication and authorization

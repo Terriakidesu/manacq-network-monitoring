@@ -50,4 +50,6 @@ Probe tests use local TCP, HTTP, DNS and SNMP fixtures. The database migration i
 
 ## Current migration slice
 
-The current implementation establishes identity sessions, campus/device inventory, TCP/HTTP/DNS/SNMPv2c checks, observations, a leased worker queue, initial incident thresholds, overview/diagnostics pages, and device/check flows. Problem reports, full incident workflows, analytics/exports, legacy import, production service packaging, backups and cutover remain planned work; their pages are not represented with fake records or readings.
+The current implementation includes identity sessions, campus/device inventory, TCP/HTTP/DNS/SNMPv2c checks, observations, a leased worker queue, incident lifecycle, problem reports, analytics/CSV exports, diagnostics, and device/check workflows. Legacy import, an approved retention policy, production service packaging, backups and cutover remain planned work.
+
+Observation cleanup is available as an explicit maintenance command. It previews by default; deletion requires `--apply` and confirmation of the exact target database name. No retention age or automatic schedule is configured.

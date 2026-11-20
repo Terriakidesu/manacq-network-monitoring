@@ -2,6 +2,8 @@ import postgres, { type Sql } from "postgres";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 
+export { countObservationsBefore, pruneObservationsBefore } from "./retention";
+
 export function createDatabase(
   connectionString = process.env.DATABASE_URL,
 ): Sql | null {

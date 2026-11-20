@@ -13,6 +13,7 @@
     "dev:web": "bun run --cwd apps/web dev",
     "dev:worker": "bun --watch apps/worker/src/index.ts",
     "db:migrate": "bun tools/migrate.ts",
+    "db:prune-observations": "bun tools/retention/prune-observations.ts",
     "bootstrap:admin": "bun tools/admin/bootstrap-admin.ts",
     "build": "bun run typecheck && bun run --cwd apps/web build",
     "typecheck": "tsc --noEmit",

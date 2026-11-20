@@ -21,6 +21,9 @@ import { PostgresRepository } from "./repository";
 const SESSION_COOKIE = "monitor_session";
 const CSRF_COOKIE = "monitor_csrf";
 const SESSION_DEFAULT_TTL_HOURS = 12;
+const LOGIN_FAILURE_WINDOW_MS = 60_000;
+const LOGIN_FAILURE_LIMIT = 8;
+const LOGIN_FAILURE_BUCKET_LIMIT = 5_000;
 const dummyPasswordHash = Bun.password.hash("dummy-login-password", {
   algorithm: "argon2id",
   memoryCost: 19_456,
@@ -407,8 +410,10 @@ export function createApiApp(options: ApiOptions = {}) {
         const username = body.username.trim();
         const now = Date.now();
         const key = username.toLowerCase();
-        const failures = (loginFailures.get(key) ?? []).filter((at) => now - at < 60_000);
-        if (failures.length >= 8) {
+        const failures = (loginFailures.get(key) ?? []).filter(
+          (at) => now - at < LOGIN_FAILURE_WINDOW_MS,
+        );
+        if (failures.length >= LOGIN_FAILURE_LIMIT) {
           return json(
             { error: { code: "RATE_LIMITED", message: "Too many login attempts" } },
             429,
@@ -430,12 +435,21 @@ export function createApiApp(options: ApiOptions = {}) {
 
         if (!account || !valid) {
           failures.push(now);
-          loginFailures.set(key, failures);
-          if (loginFailures.size > 5_000) {
+          if (
+            !loginFailures.has(key) &&
+            loginFailures.size >= LOGIN_FAILURE_BUCKET_LIMIT
+          ) {
             for (const [attemptKey, timestamps] of loginFailures) {
-              if (timestamps.every((at) => now - at >= 60_000)) loginFailures.delete(attemptKey);
+              if (timestamps.every((at) => now - at >= LOGIN_FAILURE_WINDOW_MS)) {
+                loginFailures.delete(attemptKey);
+              }
+            }
+            if (loginFailures.size >= LOGIN_FAILURE_BUCKET_LIMIT) {
+              const oldestKey = loginFailures.keys().next().value;
+              if (oldestKey !== undefined) loginFailures.delete(oldestKey);
             }
           }
+          loginFailures.set(key, failures);
           return json(
             { error: { code: "INVALID_CREDENTIALS", message: "Username or password is incorrect" } },
             401,

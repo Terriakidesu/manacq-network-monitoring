@@ -660,6 +660,19 @@ describe("versioned API security and health", () => {
     expect(await unknown.response.json()).toEqual(await incorrect.response.json());
   });
 
+  test("login attempts are rate limited after repeated failures", async () => {
+    startApp();
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      expect((await signIn("student", "incorrect password")).response.status).toBe(401);
+    }
+    const limited = await signIn("student", "incorrect password");
+    expect(limited.response.status).toBe(429);
+    expect(limited.response.headers.get("retry-after")).toBe("60");
+    expect(await limited.response.json()).toMatchObject({
+      error: { code: "RATE_LIMITED" },
+    });
+  });
+
   test("staff can acknowledge and resolve incidents while reporters cannot", async () => {
     startApp();
     const incidentId = "85b96267-53a3-4c4b-bbec-c32be94d7abc";

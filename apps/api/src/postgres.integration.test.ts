@@ -1,6 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { createDatabase, runMigrations } from "../../../packages/database/src";
+import {
+  countObservationsBefore,
+  createDatabase,
+  pruneObservationsBefore,
+  runMigrations,
+} from "../../../packages/database/src";
 import { PostgresRepository } from "./repository";
 import { createApiApp } from "./app";
 
@@ -153,6 +158,9 @@ integration("PostgreSQL-backed inventory and session integration", () => {
       SELECT version FROM schema_migrations ORDER BY version
     `;
     expect(result.map(({ version }) => version)).toContain("001_initial.sql");
+    expect(result.map(({ version }) => version)).toContain(
+      "003_observation_retention_index.sql",
+    );
   });
 
   test("inventory, run protection, and incident lifecycle use PostgreSQL", async () => {
@@ -677,5 +685,63 @@ integration("PostgreSQL-backed inventory and session integration", () => {
     expect(csvResponse.status).toBe(200);
     expect(await csvResponse.text()).toContain('"scheduled_samples"');
     expect(await repository!.ready()).toBe(true);
+
+    const retentionCutoff = successAt;
+    expect(await countObservationsBefore(database!, retentionCutoff)).toBe(2n);
+    const runsBeforeRetention = await database!`
+      SELECT count(*)::integer AS count
+      FROM check_runs
+      WHERE check_id = ${createdCheck.id}
+    `;
+    const incidentsBeforeRetention = await database!`
+      SELECT count(*)::integer AS count
+      FROM incidents
+      WHERE check_id = ${createdCheck.id}
+    `;
+    const reportsBeforeRetention = await database!`
+      SELECT count(*)::integer AS count
+      FROM problem_reports
+      WHERE campus_id = ${createdCampus.id}
+    `;
+
+    const pruned = await pruneObservationsBefore(database!, retentionCutoff, 1);
+    expect(pruned).toEqual({ deleted: 2n, batches: 2 });
+    expect(await countObservationsBefore(database!, retentionCutoff)).toBe(0n);
+    const retainedObservations = await database!`
+      SELECT count(*)::integer AS count
+      FROM observations
+      WHERE check_id = ${createdCheck.id}
+        AND observed_at >= ${retentionCutoff}
+    `;
+    const runsAfterRetention = await database!`
+      SELECT count(*)::integer AS count
+      FROM check_runs
+      WHERE check_id = ${createdCheck.id}
+    `;
+    const incidentsAfterRetention = await database!`
+      SELECT count(*)::integer AS count
+      FROM incidents
+      WHERE check_id = ${createdCheck.id}
+    `;
+    const reportsAfterRetention = await database!`
+      SELECT count(*)::integer AS count
+      FROM problem_reports
+      WHERE campus_id = ${createdCampus.id}
+    `;
+    expect(retainedObservations[0]?.count).toBe(5);
+    expect(runsAfterRetention[0]?.count).toBe(runsBeforeRetention[0]?.count);
+    expect(incidentsAfterRetention[0]?.count).toBe(incidentsBeforeRetention[0]?.count);
+    expect(reportsAfterRetention[0]?.count).toBe(reportsBeforeRetention[0]?.count);
+
+    await database!`
+      UPDATE users SET disabled_at = now() WHERE username = ${username}
+    `;
+    const disabledSessionResponse = await app!.handle(
+      new Request(
+        "http://localhost/api/v1/analytics/availability?from=2026-11-01&through=2026-11-20",
+        { headers },
+      ),
+    );
+    expect(disabledSessionResponse.status).toBe(401);
   });
 });
