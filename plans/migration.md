@@ -551,13 +551,13 @@ API conventions:
 | **5. Incidents and dashboard** | Threshold rules, dedupe, timelines, summaries and charts | Domain tests and dashboard/query agreement |
 | **6. Problem reporting** | Student flow, queue, messages, assignment, evidence and SLA behavior | Ownership/privacy and lifecycle tests pass |
 | **7. Analytics and exports** | Defined report calculations, filters, CSV and print views | Report totals match independently verified SQL |
-| **8. Data disposition and hardening** | No-import decision, security tests, observation retention, disposable restore/load rehearsals | No legacy/production access; local hardening checks pass; capacity target deferred until workload is defined |
+| **8. Data disposition and hardening** | No-import decision, security tests, observation retention, disposable restore/load rehearsals | No legacy/production access; local hardening checks pass; fleet-capacity acceptance is out of scope |
 | **9. Deployment and pilot (out of scope)** | Service definitions, production backups and real-equipment pilot | Not applicable to this proof of concept |
 | **10. Cutover (out of scope)** | Final import, traffic switch and operational verification | Not applicable; no deployment or cutover will occur |
 
 Build vertical slices: API, database, worker behavior and UI together. Avoid implementing the entire backend before validating that the frontend and real probes work with it.
 
-Phase 8's legacy-import deliverable is waived for the current scope because no retained legacy data exists. The remaining hardening gates still apply; load-test targets must be supplied from the expected fleet and retention policy rather than guessed.
+Phase 8's legacy-import deliverable is waived for the current scope because no retained legacy data exists. Local security, retention and restore checks apply. A representative-capacity acceptance target is not applicable to this proof of concept; no fleet size, history requirement or retention period was supplied.
 
 The analytics load harness accepts an explicit workload, requires a disposable `TEST_DATABASE_URL`, and removes its synthetic fixture on completion. Its output is a measurement, not a capacity acceptance threshold.
 
@@ -581,8 +581,8 @@ Owner scope clarification: this application is a proof of concept and will not b
 ### PostgreSQL integration tests
 
 - Migration from an empty database.
-- Import transformations.
-- Foreign keys and ID preservation.
+- Import transformations and ID preservation (not applicable: no retained source data).
+- Foreign keys and relational integrity.
 - Observation/incident transactions.
 - Worker leases and restart behavior.
 - Filtering and pagination.
@@ -603,7 +603,7 @@ Use controlled local fixtures for:
 
 ### Browser tests
 
-- Login/logout for each role.
+- Browser login/logout and core workflows for reporter and staff roles; role permissions are covered by API tests.
 - Student cannot read another student’s report.
 - Internal staff notes never appear to students.
 - Unauthorized direct API requests fail.
@@ -620,9 +620,9 @@ Use controlled local fixtures for:
 - Slow/unreachable devices.
 - API restart during a report submission.
 - Backup restoration.
-- Representative fleet/history load.
+- Synthetic load measurement; fleet-capacity acceptance is out of scope.
 
-Set performance targets from the expected number of devices, check intervals, retention and concurrent users—not arbitrary guesses.
+Set performance targets only if the project scope changes; base them on approved fleet, check interval, retention and concurrency inputs rather than guesses.
 
 ---
 
@@ -665,25 +665,36 @@ If rollback is required:
 
 ---
 
-## 13. Final acceptance criteria
+## 13. Proof-of-concept acceptance
 
-The migration is complete when:
+This checklist records the accepted proof-of-concept scope, not production readiness or a production migration:
 
-- [ ] The new application runs independently in its own directory.
-- [ ] The original repository and database remain unchanged.
-- [ ] Removed policy/enforcement modules are absent from the new application.
-- [ ] Supported probes produce real, verified observations.
-- [ ] Unknown and stale states are distinct from outages.
-- [ ] Incidents open, deduplicate, recover and resolve correctly.
-- [ ] Students can submit reports without exposing other users’ data.
-- [ ] Staff can investigate reports using actual monitoring evidence.
-- [ ] Monitoring reports and exports match documented calculations.
-- [ ] Existing passwords and selected historical data migrate successfully. (Not applicable: no retained legacy data.)
-- [ ] API and worker run reliably as services on the target OS. (Out of scope: proof of concept only.)
-- [ ] Security, integration and browser tests pass.
-- [ ] Backup restoration and rollback procedures are verified. (Disposable restore rehearsal completed; production rollback is out of scope.)
-- [ ] Setup and operations documentation matches the proof-of-concept scope.
+- [x] The new application runs independently in its own directory.
+- [x] The legacy application and database remain untouched; verification used only controlled fixtures and the disposable database.
+- [x] Legacy user-policy/enforcement modules and tables are absent; probe-target allowlists remain only as security controls.
+- [x] Supported probes produce verified observations from local fixtures.
+- [x] Unknown and stale states are distinct from outages.
+- [x] Incidents open, deduplicate, recover and resolve correctly.
+- [x] Reporters can submit reports without exposing another reporter's data.
+- [x] Staff can investigate reports using linked monitoring incidents.
+- [x] Monitoring reports and exports match documented calculations.
+- [x] Password/history import is not applicable: the owner confirmed there is no retained legacy data.
+- [x] API/worker service installation and real-equipment piloting are out of scope; this proof of concept will not be deployed.
+- [x] Security, integration and browser checks pass (evidence below).
+- [x] Backup restore was rehearsed on a disposable database; production rollback is out of scope.
+- [x] Setup and operations documentation matches the proof-of-concept scope.
 
-**Recommended first milestone:** in the new directory, prove **existing password verification + PostgreSQL access + all four probe types**, then build one complete device-monitoring flow. That validates the riskiest assumptions before committing to the full rebuild.
+### Verification evidence (2026-11-20)
 
-Execute this plan as incremental vertical slices. Track completed work in Git history; phases remain open until their completion gates are met.
+- `bun run test`: 22 passed, 4 optional integration tests skipped, 0 failed.
+- With `TEST_DATABASE_URL` set to `manacq_network_monitoring_test`, `bun run test:api`: 11 passed, 0 failed.
+- `bun run test:probes`: 5 passed, 0 failed. `bun run build`: typecheck passed and Vite built 1,636 modules.
+- Playwright on the local UI exercised reporter login and report submission; staff assignment, private note, public reply and state change; reporter visibility (public reply visible, private note hidden); another reporter's direct request returned 404; and a staff member linked an existing fixture incident. At 390×844, the problem-report view had no horizontal overflow and the mobile navigation opened and closed.
+- Disposable-database checks found no policy/enforcement tables. Temporary browser-test users, sessions and reports were removed afterward. The synthetic analytics load harness and disposable restore rehearsal are separately recorded above and in `docs/operations.md`.
+- A bounded analytics load smoke run created 48 synthetic observations and issued four requests at concurrency two; its fixture was removed. This confirms the harness works, not that any fleet-capacity target has been met.
+
+No representative-fleet capacity threshold is asserted: the expected fleet, history and retention requirements were not specified and are outside this proof-of-concept scope.
+
+**Initial milestone completed:** password/session verification, PostgreSQL access, the four probe types, and an end-to-end monitoring workflow were validated using local fixtures.
+
+The in-scope proof-of-concept work was executed as incremental vertical slices and is tracked in Git history. Deployment, production load acceptance and cutover remain intentionally out of scope.
