@@ -538,6 +538,144 @@ integration("PostgreSQL-backed inventory and session integration", () => {
       WHERE check_id = ${createdCheck.id}
     `;
     expect(observations[0]?.count).toBe(0);
+
+    const now = new Date();
+    const todayUtc = new Date(Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth(),
+      now.getUTCDate(),
+    ));
+    const firstDay = new Date(todayUtc.getTime() - 2 * 24 * 60 * 60 * 1_000);
+    const successAt = new Date(firstDay.getTime() + 12 * 60 * 60 * 1_000);
+    const unknownAt = new Date(firstDay.getTime() + 13 * 60 * 60 * 1_000);
+    const failureAt = new Date(firstDay.getTime() + 36 * 60 * 60 * 1_000);
+    const manualAt = new Date(firstDay.getTime() + 37 * 60 * 60 * 1_000);
+    const insertObservation = async (
+      source: "scheduled" | "manual",
+      observedAt: Date,
+      result: "success" | "failure" | "unknown",
+      latencyMs: number | null,
+    ) => {
+      const runs = await database!<{ id: string }[]>`
+        INSERT INTO check_runs (check_id, source, status, queued_at, completed_at)
+        VALUES (${createdCheck.id}, ${source}, 'completed', ${observedAt}, ${observedAt})
+        RETURNING id
+      `;
+      await database!`
+        INSERT INTO observations (
+          check_id, run_id, observed_at, result, latency_ms, source
+        )
+        VALUES (
+          ${createdCheck.id}, ${runs[0]!.id}, ${observedAt},
+          ${result}, ${latencyMs}, ${source}
+        )
+      `;
+    };
+    await insertObservation("scheduled", firstDay, "unknown", null);
+    await insertObservation(
+      "scheduled",
+      new Date(firstDay.getTime() - 1),
+      "success",
+      50,
+    );
+    await insertObservation(
+      "scheduled",
+      new Date(todayUtc.getTime() + 24 * 60 * 60 * 1_000),
+      "failure",
+      100,
+    );
+    await insertObservation("scheduled", successAt, "success", 20);
+    await insertObservation("scheduled", unknownAt, "unknown", null);
+    await insertObservation("scheduled", failureAt, "failure", 80);
+    await insertObservation("manual", manualAt, "success", 5);
+
+    const outageOpenedAt = new Date(firstDay.getTime() + 40 * 60 * 60 * 1_000);
+    const outageRecoveredAt = new Date(outageOpenedAt.getTime() + 60 * 60 * 1_000);
+    await database!`
+      UPDATE incidents
+      SET opened_at = ${outageOpenedAt},
+          recovered_at = ${outageRecoveredAt},
+          resolved_at = ${new Date(outageRecoveredAt.getTime() + 30 * 60 * 1_000)}
+      WHERE id = ${incidentId}
+    `;
+
+    const fromDate = firstDay.toISOString().slice(0, 10);
+    const throughDate = todayUtc.toISOString().slice(0, 10);
+    const analyticsResponse = await app!.handle(
+      new Request(
+        `http://localhost/api/v1/analytics/availability?from=${fromDate}&through=${throughDate}&campusId=${createdCampus.id}`,
+        { headers },
+      ),
+    );
+    expect(analyticsResponse.status).toBe(200);
+    const analytics = await analyticsResponse.json() as {
+      totals: {
+        devices: number;
+        scheduledSamples: number;
+        successSamples: number;
+        failureSamples: number;
+        unknownSamples: number;
+        sampleSuccessRate: number | null;
+        incidentsOpened: number;
+        outageMinutes: number;
+        reportsSubmitted: number;
+        reportsResolved: number;
+      };
+      devices: {
+        deviceId: string;
+        scheduledSamples: number;
+        latencySamples: number;
+        averageLatencyMs: number | null;
+        p95LatencyMs: number | null;
+        reportsSubmitted: number;
+      }[];
+      daily: {
+        date: string;
+        scheduledSamples: number;
+        sampleSuccessRate: number | null;
+      }[];
+    };
+    expect(analytics.totals).toMatchObject({
+      devices: 1,
+      scheduledSamples: 4,
+      successSamples: 1,
+      failureSamples: 1,
+      unknownSamples: 2,
+      sampleSuccessRate: 0.5,
+      incidentsOpened: 1,
+      outageMinutes: 60,
+      reportsSubmitted: 2,
+      reportsResolved: 1,
+    });
+    expect(analytics.devices).toMatchObject([{
+      deviceId: createdDevice.id,
+      scheduledSamples: 4,
+      latencySamples: 2,
+      averageLatencyMs: 50,
+      p95LatencyMs: 77,
+      reportsSubmitted: 1,
+    }]);
+    expect(analytics.daily).toMatchObject([
+      {
+        date: fromDate,
+        scheduledSamples: 3,
+        successSamples: 1,
+        failureSamples: 0,
+        unknownSamples: 2,
+        sampleSuccessRate: 1,
+      },
+      { date: new Date(firstDay.getTime() + 24 * 60 * 60 * 1_000).toISOString().slice(0, 10), scheduledSamples: 1, sampleSuccessRate: 0 },
+      { date: throughDate, scheduledSamples: 0, sampleSuccessRate: null },
+    ]);
+
+    const csvResponse = await app!.handle(
+      new Request(
+        `http://localhost/api/v1/exports/availability.csv?from=${fromDate}&through=${throughDate}&campusId=${createdCampus.id}`,
+        { headers },
+      ),
+    );
+    expect(csvResponse.status).toBe(200);
+    expect(await csvResponse.text()).toContain('"scheduled_samples"');
     expect(await repository!.ready()).toBe(true);
   });
 });

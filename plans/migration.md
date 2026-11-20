@@ -398,6 +398,15 @@ Display collection gaps explicitly. An empty dataset must not become “100% upt
 
 Use UTC storage, explicit display/report timezones and consistent time-range boundaries.
 
+The first monitoring-analytics slice uses these explicit rules:
+
+- Date filters are inclusive UTC calendar dates, translated to a half-open timestamp range; the end is capped at the current time for an in-progress day.
+- Availability is a sample success rate over scheduled observations: successes divided by success plus failure samples. Unknown samples are counted separately and excluded from the denominator. No known samples means no rate; this is not time-weighted uptime.
+- Mean and p95 latency use non-null latency values from scheduled observations only. Daily rows are emitted even for days with no samples.
+- Incident frequency counts incidents opened in the range. Outage minutes are the overlap between the range and each incident's open-to-recovered interval, using resolution time only when recovery was not recorded.
+- Problem-report counts use reports submitted in the range. Response and resolution averages include only milestones that occurred before the range end; reports without a device remain in filtered totals.
+- Raw SNMP values are not aggregated until counter/gauge semantics and measurement units are modeled.
+
 ---
 
 ## 8. React application

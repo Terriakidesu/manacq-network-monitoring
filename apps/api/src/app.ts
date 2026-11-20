@@ -9,6 +9,8 @@ import {
 import type {
   AppRepository,
   IncidentFilters,
+  MonitoringAnalytics,
+  MonitoringAnalyticsFilters,
   NewCheck,
   ProblemReportFilters,
   SafeUser,
@@ -54,6 +56,137 @@ const json = (
 
 const digest = (value: string): string =>
   createHash("sha256").update(value).digest("hex");
+
+function parseUtcDate(value: string): Date | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value
+    ? null
+    : date;
+}
+
+function analyticsFilters(
+  fromValue: string,
+  throughValue: string,
+  campusId?: string,
+  deviceId?: string,
+): MonitoringAnalyticsFilters | null {
+  const from = parseUtcDate(fromValue);
+  const through = parseUtcDate(throughValue);
+  if (!from || !through || from > through) return null;
+
+  const dayMs = 24 * 60 * 60 * 1_000;
+  const dayCount = Math.floor((through.getTime() - from.getTime()) / dayMs) + 1;
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  if (dayCount > 366 || through.getTime() > todayUtc) return null;
+
+  const endOfSelectedDay = through.getTime() + dayMs;
+  const to = new Date(Math.min(endOfSelectedDay, now.getTime()));
+  return {
+    from,
+    to,
+    fromDate: fromValue,
+    throughDate: throughValue,
+    ...(campusId ? { campusId } : {}),
+    ...(deviceId ? { deviceId } : {}),
+  };
+}
+
+function csvCell(value: string | number | null): string {
+  const text = value === null ? "" : String(value);
+  const safe = typeof value === "string" && /^[\t\r\n ]*[=+\-@]/.test(value)
+    ? `'${value}`
+    : text;
+  return `"${safe.replaceAll('"', '""')}"`;
+}
+
+function csvPercent(value: number | null): number | null {
+  return value === null ? null : Number((value * 100).toFixed(2));
+}
+
+function availabilityCsv(analytics: MonitoringAnalytics): string {
+  const rows: (string | number | null)[][] = [
+    [
+      "row_type",
+      "from_utc",
+      "through_utc",
+      "campus_id",
+      "campus_name",
+      "device_id",
+      "device_name",
+      "scheduled_samples",
+      "success_samples",
+      "failure_samples",
+      "unknown_samples",
+      "sample_success_rate_percent",
+      "latency_samples",
+      "average_latency_ms",
+      "p95_latency_ms",
+      "incidents_opened",
+      "outage_minutes",
+      "problem_reports_submitted",
+      "problem_reports_resolved",
+      "average_first_response_minutes",
+      "average_resolution_minutes",
+    ],
+    [
+      "total",
+      analytics.fromDate,
+      analytics.throughDate,
+      null,
+      "All selected campuses",
+      null,
+      "All selected devices",
+      analytics.totals.scheduledSamples,
+      analytics.totals.successSamples,
+      analytics.totals.failureSamples,
+      analytics.totals.unknownSamples,
+      csvPercent(analytics.totals.sampleSuccessRate),
+      null,
+      null,
+      null,
+      analytics.totals.incidentsOpened,
+      Number(analytics.totals.outageMinutes.toFixed(2)),
+      analytics.totals.reportsSubmitted,
+      analytics.totals.reportsResolved,
+      analytics.totals.averageFirstResponseMinutes === null
+        ? null
+        : Number(analytics.totals.averageFirstResponseMinutes.toFixed(2)),
+      analytics.totals.averageResolutionMinutes === null
+        ? null
+        : Number(analytics.totals.averageResolutionMinutes.toFixed(2)),
+    ],
+    ...analytics.devices.map((device) => [
+      "device",
+      analytics.fromDate,
+      analytics.throughDate,
+      device.campusId,
+      device.campusName,
+      device.deviceId,
+      device.deviceName,
+      device.scheduledSamples,
+      device.successSamples,
+      device.failureSamples,
+      device.unknownSamples,
+      csvPercent(device.sampleSuccessRate),
+      device.latencySamples,
+      device.averageLatencyMs === null ? null : Number(device.averageLatencyMs.toFixed(2)),
+      device.p95LatencyMs === null ? null : Number(device.p95LatencyMs.toFixed(2)),
+      device.incidentsOpened,
+      Number(device.outageMinutes.toFixed(2)),
+      device.reportsSubmitted,
+      device.reportsResolved,
+      device.averageFirstResponseMinutes === null
+        ? null
+        : Number(device.averageFirstResponseMinutes.toFixed(2)),
+      device.averageResolutionMinutes === null
+        ? null
+        : Number(device.averageResolutionMinutes.toFixed(2)),
+    ]),
+  ];
+  return `${rows.map((row) => row.map(csvCell).join(",")).join("\r\n")}\r\n`;
+}
 
 function safeEqual(left: string, right: string): boolean {
   const leftBuffer = Buffer.from(left);
@@ -138,6 +271,13 @@ const checkBody = t.Object({
   }),
   intervalSeconds: t.Optional(t.Integer({ minimum: 10, maximum: 86_400 })),
   timeoutMs: t.Optional(t.Integer({ minimum: 100, maximum: 30_000 })),
+});
+
+const availabilityQuery = t.Object({
+  from: t.String({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" }),
+  through: t.String({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" }),
+  campusId: t.Optional(t.String({ format: "uuid" })),
+  deviceId: t.Optional(t.String({ format: "uuid" })),
 });
 
 export function createApiApp(options: ApiOptions = {}) {
@@ -640,6 +780,68 @@ export function createApiApp(options: ApiOptions = {}) {
           detail: t.Optional(t.String({ maxLength: 1_000 })),
         }),
       },
+    )
+    .get(
+      "/api/v1/analytics/availability",
+      async ({ query, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        const filters = analyticsFilters(
+          query.from,
+          query.through,
+          query.campusId,
+          query.deviceId,
+        );
+        if (!filters) {
+          set.status = 422;
+          return {
+            error: {
+              code: "INVALID_ANALYTICS_RANGE",
+              message: "Choose a valid UTC date range of at most 366 days ending today or earlier",
+            },
+          };
+        }
+        return await repository.monitoringAnalytics(filters);
+      },
+      { query: availabilityQuery },
+    )
+    .get(
+      "/api/v1/exports/availability.csv",
+      async ({ query, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        const filters = analyticsFilters(
+          query.from,
+          query.through,
+          query.campusId,
+          query.deviceId,
+        );
+        if (!filters) {
+          set.status = 422;
+          return {
+            error: {
+              code: "INVALID_ANALYTICS_RANGE",
+              message: "Choose a valid UTC date range of at most 366 days ending today or earlier",
+            },
+          };
+        }
+        const analytics = await repository.monitoringAnalytics(filters);
+        return new Response(availabilityCsv(analytics), {
+          headers: {
+            "content-type": "text/csv; charset=utf-8",
+            "content-disposition": `attachment; filename="availability-${filters.fromDate}-${filters.throughDate}.csv"`,
+          },
+        });
+      },
+      { query: availabilityQuery },
     )
     .get("/api/v1/problem-reports/options", async ({ request, set }) => {
       if (!repository) return unavailable;

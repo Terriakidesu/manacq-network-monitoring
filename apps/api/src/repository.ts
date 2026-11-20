@@ -244,6 +244,71 @@ export type AddProblemReportMessageResult =
   | { kind: "created" }
   | { kind: "not_found" | "forbidden" | "resolved" };
 
+export interface MonitoringAnalyticsFilters {
+  from: Date;
+  to: Date;
+  fromDate: string;
+  throughDate: string;
+  campusId?: string;
+  deviceId?: string;
+}
+
+export interface MonitoringAnalyticsDevice {
+  deviceId: string;
+  deviceName: string;
+  campusId: string;
+  campusName: string;
+  scheduledSamples: number;
+  successSamples: number;
+  failureSamples: number;
+  unknownSamples: number;
+  sampleSuccessRate: number | null;
+  latencySamples: number;
+  averageLatencyMs: number | null;
+  p95LatencyMs: number | null;
+  incidentsOpened: number;
+  outageMinutes: number;
+  reportsSubmitted: number;
+  reportsResolved: number;
+  averageFirstResponseMinutes: number | null;
+  averageResolutionMinutes: number | null;
+}
+
+export interface MonitoringAnalyticsTotals {
+  devices: number;
+  scheduledSamples: number;
+  successSamples: number;
+  failureSamples: number;
+  unknownSamples: number;
+  sampleSuccessRate: number | null;
+  incidentsOpened: number;
+  outageMinutes: number;
+  reportsSubmitted: number;
+  reportsResolved: number;
+  averageFirstResponseMinutes: number | null;
+  averageResolutionMinutes: number | null;
+}
+
+export interface MonitoringAnalyticsDay {
+  date: string;
+  scheduledSamples: number;
+  successSamples: number;
+  failureSamples: number;
+  unknownSamples: number;
+  sampleSuccessRate: number | null;
+  averageLatencyMs: number | null;
+  p95LatencyMs: number | null;
+}
+
+export interface MonitoringAnalytics {
+  fromDate: string;
+  throughDate: string;
+  dataThrough: string;
+  totals: MonitoringAnalyticsTotals;
+  devices: MonitoringAnalyticsDevice[];
+  daily: MonitoringAnalyticsDay[];
+}
+
 export interface AppRepository {
   ready(): Promise<boolean>;
   userByUsername(username: string): Promise<(SafeUser & { passwordHash: string }) | null>;
@@ -269,6 +334,7 @@ export interface AppRepository {
     actorId: string,
     detail: string | null,
   ): Promise<IncidentMutationResult>;
+  monitoringAnalytics(filters: MonitoringAnalyticsFilters): Promise<MonitoringAnalytics>;
   problemReportOptions(isStaff: boolean): Promise<ProblemReportOptions>;
   listProblemReports(
     reporterId: string | null,
@@ -414,6 +480,43 @@ interface ProblemReportMessageRow {
   created_at: Date;
 }
 
+interface MonitoringAnalyticsDeviceRow {
+  device_id: string;
+  device_name: string;
+  campus_id: string;
+  campus_name: string;
+  scheduled_samples: number;
+  success_samples: number;
+  failure_samples: number;
+  unknown_samples: number;
+  latency_samples: number;
+  average_latency_ms: number | null;
+  p95_latency_ms: number | null;
+  incidents_opened: number;
+  outage_minutes: number;
+  reports_submitted: number;
+  reports_resolved: number;
+  average_first_response_minutes: number | null;
+  average_resolution_minutes: number | null;
+}
+
+interface MonitoringAnalyticsDayRow {
+  date: string;
+  scheduled_samples: number;
+  success_samples: number;
+  failure_samples: number;
+  unknown_samples: number;
+  average_latency_ms: number | null;
+  p95_latency_ms: number | null;
+}
+
+interface MonitoringAnalyticsReportTotalsRow {
+  reports_submitted: number;
+  reports_resolved: number;
+  average_first_response_minutes: number | null;
+  average_resolution_minutes: number | null;
+}
+
 function mapProblemReport(row: ProblemReportRow): ProblemReportSummary {
   return {
     id: row.id,
@@ -510,6 +613,11 @@ function mapIncident(row: IncidentRow): IncidentSummary {
     resolvedAt: row.resolved_at?.toISOString() ?? null,
     lastFailureAt: row.last_failure_at.toISOString(),
   };
+}
+
+function sampleSuccessRate(successes: number, failures: number): number | null {
+  const knownSamples = successes + failures;
+  return knownSamples === 0 ? null : successes / knownSamples;
 }
 
 function mapDevice(row: DeviceRow, now = new Date()): DeviceSummary {
@@ -922,6 +1030,222 @@ export class PostgresRepository implements AppRepository {
     if (outcome.kind !== "updated") return outcome;
     const incident = await this.getIncident(incidentId);
     return incident ? { kind: "updated", incident } : { kind: "not_found" };
+  }
+
+  async monitoringAnalytics(
+    filters: MonitoringAnalyticsFilters,
+  ): Promise<MonitoringAnalytics> {
+    const campusId = filters.campusId ?? null;
+    const deviceId = filters.deviceId ?? null;
+    const [deviceRows, reportTotalsRows, dailyRows] = await Promise.all([
+      this.sql<MonitoringAnalyticsDeviceRow[]>`
+        WITH filtered_devices AS (
+          SELECT d.id, d.name, d.campus_id, c.name AS campus_name
+          FROM devices d
+          JOIN campuses c ON c.id = d.campus_id
+          WHERE (${campusId}::uuid IS NULL OR d.campus_id = ${campusId}::uuid)
+            AND (${deviceId}::uuid IS NULL OR d.id = ${deviceId}::uuid)
+        ),
+        observation_stats AS (
+          SELECT ch.device_id,
+            count(*)::int AS scheduled_samples,
+            count(*) FILTER (WHERE o.result = 'success')::int AS success_samples,
+            count(*) FILTER (WHERE o.result = 'failure')::int AS failure_samples,
+            count(*) FILTER (WHERE o.result = 'unknown')::int AS unknown_samples,
+            count(o.latency_ms)::int AS latency_samples,
+            avg(o.latency_ms)::float8 AS average_latency_ms,
+            percentile_cont(0.95) WITHIN GROUP (ORDER BY o.latency_ms)
+              FILTER (WHERE o.latency_ms IS NOT NULL) AS p95_latency_ms
+          FROM observations o
+          JOIN checks ch ON ch.id = o.check_id
+          JOIN filtered_devices fd ON fd.id = ch.device_id
+          WHERE o.source = 'scheduled'
+            AND o.observed_at >= ${filters.from}
+            AND o.observed_at < ${filters.to}
+          GROUP BY ch.device_id
+        ),
+        incident_stats AS (
+          SELECT ch.device_id,
+            count(*) FILTER (
+              WHERE incident.opened_at >= ${filters.from}
+                AND incident.opened_at < ${filters.to}
+            )::int AS incidents_opened,
+            coalesce(sum(greatest(
+              0.0,
+              extract(epoch FROM (
+                least(
+                  coalesce(incident.recovered_at, incident.resolved_at, ${filters.to}),
+                  ${filters.to}
+                ) - greatest(incident.opened_at, ${filters.from})
+              )) / 60.0
+            )), 0)::float8 AS outage_minutes
+          FROM incidents incident
+          JOIN checks ch ON ch.id = incident.check_id
+          JOIN filtered_devices fd ON fd.id = ch.device_id
+          WHERE incident.opened_at < ${filters.to}
+            AND coalesce(incident.recovered_at, incident.resolved_at, ${filters.to}) > ${filters.from}
+          GROUP BY ch.device_id
+        ),
+        report_stats AS (
+          SELECT report.device_id,
+            count(*)::int AS reports_submitted,
+            count(*) FILTER (
+              WHERE report.resolved_at IS NOT NULL
+                AND report.resolved_at < ${filters.to}
+            )::int AS reports_resolved,
+            (avg(extract(epoch FROM (report.first_response_at - report.created_at)) / 60.0)
+              FILTER (
+                WHERE report.first_response_at IS NOT NULL
+                  AND report.first_response_at < ${filters.to}
+              ))::float8 AS average_first_response_minutes,
+            (avg(extract(epoch FROM (report.resolved_at - report.created_at)) / 60.0)
+              FILTER (
+                WHERE report.resolved_at IS NOT NULL
+                  AND report.resolved_at < ${filters.to}
+              ))::float8 AS average_resolution_minutes
+          FROM problem_reports report
+          JOIN filtered_devices fd ON fd.id = report.device_id
+          WHERE report.created_at >= ${filters.from}
+            AND report.created_at < ${filters.to}
+          GROUP BY report.device_id
+        )
+        SELECT fd.id AS device_id, fd.name AS device_name,
+          fd.campus_id, fd.campus_name,
+          coalesce(observation.scheduled_samples, 0)::int AS scheduled_samples,
+          coalesce(observation.success_samples, 0)::int AS success_samples,
+          coalesce(observation.failure_samples, 0)::int AS failure_samples,
+          coalesce(observation.unknown_samples, 0)::int AS unknown_samples,
+          coalesce(observation.latency_samples, 0)::int AS latency_samples,
+          observation.average_latency_ms, observation.p95_latency_ms,
+          coalesce(incident.incidents_opened, 0)::int AS incidents_opened,
+          coalesce(incident.outage_minutes, 0)::float8 AS outage_minutes,
+          coalesce(report.reports_submitted, 0)::int AS reports_submitted,
+          coalesce(report.reports_resolved, 0)::int AS reports_resolved,
+          report.average_first_response_minutes,
+          report.average_resolution_minutes
+        FROM filtered_devices fd
+        LEFT JOIN observation_stats observation ON observation.device_id = fd.id
+        LEFT JOIN incident_stats incident ON incident.device_id = fd.id
+        LEFT JOIN report_stats report ON report.device_id = fd.id
+        ORDER BY fd.campus_name, fd.name
+      `,
+      this.sql<MonitoringAnalyticsReportTotalsRow[]>`
+        SELECT count(*)::int AS reports_submitted,
+          count(*) FILTER (
+            WHERE report.resolved_at IS NOT NULL
+              AND report.resolved_at < ${filters.to}
+          )::int AS reports_resolved,
+          (avg(extract(epoch FROM (report.first_response_at - report.created_at)) / 60.0)
+            FILTER (
+              WHERE report.first_response_at IS NOT NULL
+                AND report.first_response_at < ${filters.to}
+            ))::float8 AS average_first_response_minutes,
+          (avg(extract(epoch FROM (report.resolved_at - report.created_at)) / 60.0)
+            FILTER (
+              WHERE report.resolved_at IS NOT NULL
+                AND report.resolved_at < ${filters.to}
+            ))::float8 AS average_resolution_minutes
+        FROM problem_reports report
+        WHERE report.created_at >= ${filters.from}
+          AND report.created_at < ${filters.to}
+          AND (${campusId}::uuid IS NULL OR report.campus_id = ${campusId}::uuid)
+          AND (${deviceId}::uuid IS NULL OR report.device_id = ${deviceId}::uuid)
+      `,
+      this.sql<MonitoringAnalyticsDayRow[]>`
+        WITH calendar_days AS (
+          SELECT to_char(days.day, 'YYYY-MM-DD') AS date
+          FROM generate_series(
+            ${filters.fromDate}::date,
+            ${filters.throughDate}::date,
+            interval '1 day'
+          ) AS days(day)
+        ),
+        daily_observations AS (
+          SELECT to_char(o.observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date,
+            count(*)::int AS scheduled_samples,
+            count(*) FILTER (WHERE o.result = 'success')::int AS success_samples,
+            count(*) FILTER (WHERE o.result = 'failure')::int AS failure_samples,
+            count(*) FILTER (WHERE o.result = 'unknown')::int AS unknown_samples,
+            avg(o.latency_ms)::float8 AS average_latency_ms,
+            percentile_cont(0.95) WITHIN GROUP (ORDER BY o.latency_ms)
+              FILTER (WHERE o.latency_ms IS NOT NULL) AS p95_latency_ms
+          FROM observations o
+          JOIN checks ch ON ch.id = o.check_id
+          JOIN devices d ON d.id = ch.device_id
+          WHERE o.source = 'scheduled'
+            AND o.observed_at >= ${filters.from}
+            AND o.observed_at < ${filters.to}
+            AND (${campusId}::uuid IS NULL OR d.campus_id = ${campusId}::uuid)
+            AND (${deviceId}::uuid IS NULL OR d.id = ${deviceId}::uuid)
+          GROUP BY 1
+        )
+        SELECT calendar.date,
+          coalesce(observation.scheduled_samples, 0)::int AS scheduled_samples,
+          coalesce(observation.success_samples, 0)::int AS success_samples,
+          coalesce(observation.failure_samples, 0)::int AS failure_samples,
+          coalesce(observation.unknown_samples, 0)::int AS unknown_samples,
+          observation.average_latency_ms, observation.p95_latency_ms
+        FROM calendar_days calendar
+        LEFT JOIN daily_observations observation USING (date)
+        ORDER BY calendar.date
+      `,
+    ]);
+
+    const devices = deviceRows.map((row): MonitoringAnalyticsDevice => ({
+      deviceId: row.device_id,
+      deviceName: row.device_name,
+      campusId: row.campus_id,
+      campusName: row.campus_name,
+      scheduledSamples: row.scheduled_samples,
+      successSamples: row.success_samples,
+      failureSamples: row.failure_samples,
+      unknownSamples: row.unknown_samples,
+      sampleSuccessRate: sampleSuccessRate(row.success_samples, row.failure_samples),
+      latencySamples: row.latency_samples,
+      averageLatencyMs: row.average_latency_ms,
+      p95LatencyMs: row.p95_latency_ms,
+      incidentsOpened: row.incidents_opened,
+      outageMinutes: row.outage_minutes,
+      reportsSubmitted: row.reports_submitted,
+      reportsResolved: row.reports_resolved,
+      averageFirstResponseMinutes: row.average_first_response_minutes,
+      averageResolutionMinutes: row.average_resolution_minutes,
+    }));
+    const reportTotals = reportTotalsRows[0]!;
+    const successSamples = devices.reduce((total, device) => total + device.successSamples, 0);
+    const failureSamples = devices.reduce((total, device) => total + device.failureSamples, 0);
+    const daily = dailyRows.map((row): MonitoringAnalyticsDay => ({
+      date: row.date,
+      scheduledSamples: row.scheduled_samples,
+      successSamples: row.success_samples,
+      failureSamples: row.failure_samples,
+      unknownSamples: row.unknown_samples,
+      sampleSuccessRate: sampleSuccessRate(row.success_samples, row.failure_samples),
+      averageLatencyMs: row.average_latency_ms,
+      p95LatencyMs: row.p95_latency_ms,
+    }));
+
+    return {
+      fromDate: filters.fromDate,
+      throughDate: filters.throughDate,
+      dataThrough: filters.to.toISOString(),
+      totals: {
+        devices: devices.length,
+        scheduledSamples: devices.reduce((total, device) => total + device.scheduledSamples, 0),
+        successSamples,
+        failureSamples,
+        unknownSamples: devices.reduce((total, device) => total + device.unknownSamples, 0),
+        sampleSuccessRate: sampleSuccessRate(successSamples, failureSamples),
+        incidentsOpened: devices.reduce((total, device) => total + device.incidentsOpened, 0),
+        outageMinutes: devices.reduce((total, device) => total + device.outageMinutes, 0),
+        reportsSubmitted: reportTotals.reports_submitted,
+        reportsResolved: reportTotals.reports_resolved,
+        averageFirstResponseMinutes: reportTotals.average_first_response_minutes,
+        averageResolutionMinutes: reportTotals.average_resolution_minutes,
+      },
+      devices,
+      daily,
+    };
   }
 
   async problemReportOptions(isStaff: boolean): Promise<ProblemReportOptions> {

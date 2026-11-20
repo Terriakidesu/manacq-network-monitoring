@@ -22,6 +22,7 @@ import {
   CircleHelp,
   Clock3,
   Cpu,
+  Download,
   EthernetPort,
   FileBarChart,
   Gauge,
@@ -196,6 +197,60 @@ interface ProblemReportOptions {
   campuses: { id: string; name: string }[];
   devices: { id: string; campusId: string; campusName: string; name: string }[];
   staff: { id: string; username: string; role: User["role"] }[];
+}
+
+interface MonitoringAnalyticsDevice {
+  deviceId: string;
+  deviceName: string;
+  campusId: string;
+  campusName: string;
+  scheduledSamples: number;
+  successSamples: number;
+  failureSamples: number;
+  unknownSamples: number;
+  sampleSuccessRate: number | null;
+  latencySamples: number;
+  averageLatencyMs: number | null;
+  p95LatencyMs: number | null;
+  incidentsOpened: number;
+  outageMinutes: number;
+  reportsSubmitted: number;
+  reportsResolved: number;
+  averageFirstResponseMinutes: number | null;
+  averageResolutionMinutes: number | null;
+}
+
+interface MonitoringAnalyticsDay {
+  date: string;
+  scheduledSamples: number;
+  successSamples: number;
+  failureSamples: number;
+  unknownSamples: number;
+  sampleSuccessRate: number | null;
+  averageLatencyMs: number | null;
+  p95LatencyMs: number | null;
+}
+
+interface MonitoringAnalytics {
+  fromDate: string;
+  throughDate: string;
+  dataThrough: string;
+  totals: {
+    devices: number;
+    scheduledSamples: number;
+    successSamples: number;
+    failureSamples: number;
+    unknownSamples: number;
+    sampleSuccessRate: number | null;
+    incidentsOpened: number;
+    outageMinutes: number;
+    reportsSubmitted: number;
+    reportsResolved: number;
+    averageFirstResponseMinutes: number | null;
+    averageResolutionMinutes: number | null;
+  };
+  devices: MonitoringAnalyticsDevice[];
+  daily: MonitoringAnalyticsDay[];
 }
 
 interface Overview {
@@ -506,7 +561,7 @@ function App() {
             <Route path="/incidents/:incidentId" element={staff ? <IncidentDetailPage /> : <Navigate to="/overview" replace />} />
             <Route path="/problem-reports" element={<ProblemReportsPage staff={staff} userId={user.id} />} />
             <Route path="/problem-reports/:reportId" element={<ProblemReportDetailPage staff={staff} userId={user.id} />} />
-            <Route path="/reports" element={staff ? <PlaceholderPage title="Monitoring reports" icon={FileBarChart} /> : <Navigate to="/overview" replace />} />
+            <Route path="/reports" element={staff ? <MonitoringReportsPage /> : <Navigate to="/overview" replace />} />
             <Route path="/diagnostics" element={staff ? <DiagnosticsPage /> : <Navigate to="/overview" replace />} />
             <Route path="/settings" element={staff ? <PlaceholderPage title="Settings" icon={Settings} /> : <Navigate to="/overview" replace />} />
             <Route path="*" element={<Navigate to="/overview" replace />} />
@@ -2066,6 +2121,315 @@ function AddCheckModal({ device, onClose, onCreated }: { device: Device; onClose
         </form>
       </section>
     </div>
+  );
+}
+
+function formatAnalyticsRate(value: number | null): string {
+  return value === null ? "—" : `${(value * 100).toFixed(1)}%`;
+}
+
+function formatAnalyticsMinutes(value: number | null): string {
+  if (value === null) return "—";
+  if (value < 60) return `${value.toFixed(1)} min`;
+  const hours = Math.floor(value / 60);
+  const minutes = Math.round(value % 60);
+  return minutes ? `${hours}h ${minutes}m` : `${hours}h`;
+}
+
+function formatAnalyticsDate(value: string): string {
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  }).format(new Date(`${value}T00:00:00.000Z`));
+}
+
+function formatAnalyticsTimestamp(value: string): string {
+  return new Intl.DateTimeFormat(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  }).format(new Date(value));
+}
+
+function isValidUtcDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function MonitoringReportsPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const today = new Date().toISOString().slice(0, 10);
+  const defaultFrom = new Date(Date.now() - 29 * 24 * 60 * 60 * 1_000)
+    .toISOString()
+    .slice(0, 10);
+  const from = searchParams.get("from") ?? defaultFrom;
+  const through = searchParams.get("through") ?? today;
+  const campusId = searchParams.get("campusId") ?? "";
+  const deviceId = searchParams.get("deviceId") ?? "";
+
+  useEffect(() => {
+    if (searchParams.has("from") && searchParams.has("through")) return;
+    const next = new URLSearchParams(searchParams);
+    if (!next.has("from")) next.set("from", defaultFrom);
+    if (!next.has("through")) next.set("through", today);
+    setSearchParams(next, { replace: true });
+  }, [defaultFrom, searchParams, setSearchParams, today]);
+
+  const dateRangeValid =
+    isValidUtcDate(from) &&
+    isValidUtcDate(through) &&
+    from <= through &&
+    through <= today &&
+    (Date.parse(`${through}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) /
+      (24 * 60 * 60 * 1_000) < 366;
+  const filterQuery = new URLSearchParams({ from, through });
+  if (campusId) filterQuery.set("campusId", campusId);
+  if (deviceId) filterQuery.set("deviceId", deviceId);
+  const queryString = filterQuery.toString();
+  const campuses = useQuery({
+    queryKey: ["campuses"],
+    queryFn: () => api<{ campuses: Campus[] }>("/campuses"),
+    retry: false,
+  });
+  const devices = useQuery({
+    queryKey: ["devices"],
+    queryFn: () => api<{ devices: Device[] }>("/devices"),
+    retry: false,
+  });
+  const analytics = useQuery({
+    queryKey: ["monitoring-analytics", queryString],
+    queryFn: () => api<MonitoringAnalytics>(`/analytics/availability?${queryString}`),
+    enabled: dateRangeValid,
+    retry: false,
+  });
+  const updateFilters = (values: Record<string, string>) => {
+    const next = new URLSearchParams(searchParams);
+    for (const [key, value] of Object.entries(values)) {
+      if (value) next.set(key, value);
+      else next.delete(key);
+    }
+    setSearchParams(next, { replace: true });
+  };
+  const visibleDevices = (devices.data?.devices ?? []).filter((device) =>
+    !campusId || device.campusId === campusId,
+  );
+  const data = analytics.data;
+
+  return (
+    <>
+      <PageHeading
+        eyebrow="ANALYTICS"
+        title="Monitoring reports"
+        description="Review observed availability, outage duration and support response across a UTC date range."
+        action={(
+          <a
+            className="secondary-button"
+            href={`/api/v1/exports/availability.csv?${queryString}`}
+            download
+            aria-disabled={!dateRangeValid || !data}
+            onClick={(event) => {
+              if (!dateRangeValid || !data) event.preventDefault();
+            }}
+          >
+            <Download size={15} /> Export CSV
+          </a>
+        )}
+      />
+      <section className="panel analytics-filter-panel" aria-label="Monitoring report filters">
+        <div className="analytics-filter-grid">
+          <label>
+            Start date <span>UTC, inclusive</span>
+            <input
+              type="date"
+              aria-label="Report start date"
+              value={isValidUtcDate(from) ? from : ""}
+              max={today}
+              onChange={(event) => updateFilters({ from: event.target.value })}
+            />
+          </label>
+          <label>
+            End date <span>UTC, inclusive</span>
+            <input
+              type="date"
+              aria-label="Report end date"
+              value={isValidUtcDate(through) ? through : ""}
+              max={today}
+              onChange={(event) => updateFilters({ through: event.target.value })}
+            />
+          </label>
+          <label>
+            Campus
+            <select
+              aria-label="Report campus"
+              value={campusId}
+              onChange={(event) => updateFilters({ campusId: event.target.value, deviceId: "" })}
+            >
+              <option value="">All campuses</option>
+              {(campuses.data?.campuses ?? []).map((campus) => (
+                <option key={campus.id} value={campus.id}>{campus.name}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Device
+            <select
+              aria-label="Report device"
+              value={deviceId}
+              onChange={(event) => updateFilters({ deviceId: event.target.value })}
+            >
+              <option value="">All devices</option>
+              {visibleDevices.map((device) => (
+                <option key={device.id} value={device.id}>{device.name}</option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <p className="analytics-method-note">
+          <ShieldCheck size={14} />
+          Availability is the success rate of scheduled known samples, not time-weighted uptime.
+          Unknown samples and empty days stay visible; manual checks are excluded.
+        </p>
+      </section>
+
+      {!dateRangeValid ? (
+        <p className="form-error analytics-range-error" role="alert">
+          Choose a valid UTC range of at most 366 days ending today or earlier.
+        </p>
+      ) : analytics.isLoading ? (
+        <div className="panel-loading"><LoaderCircle size={18} className="spin" /> Calculating monitoring report</div>
+      ) : analytics.isError ? (
+        <LoadError onRetry={() => void analytics.refetch()} />
+      ) : data ? (
+        <>
+          <p className="analytics-through-note">
+            Data included through {formatAnalyticsTimestamp(data.dataThrough)} UTC for {formatAnalyticsDate(data.fromDate)}–{formatAnalyticsDate(data.throughDate)}.
+          </p>
+          <section className="stats-grid analytics-stats-grid" aria-label="Monitoring report summary">
+            <StatCard
+              label="Sample success rate"
+              value={formatAnalyticsRate(data.totals.sampleSuccessRate)}
+              icon={CheckCheck}
+              tone="green"
+              note={`${data.totals.successSamples} succeeded · ${data.totals.failureSamples} failed · ${data.totals.unknownSamples} unknown`}
+            />
+            <StatCard
+              label="Scheduled samples"
+              value={data.totals.scheduledSamples}
+              icon={Activity}
+              tone="blue"
+              note={`${data.totals.devices} devices in this selection`}
+            />
+            <StatCard
+              label="Incidents opened"
+              value={data.totals.incidentsOpened}
+              icon={TriangleAlert}
+              tone="red"
+              note={`${formatAnalyticsMinutes(data.totals.outageMinutes)} outage in range`}
+            />
+            <StatCard
+              label="Problem reports"
+              value={data.totals.reportsSubmitted}
+              icon={FileBarChart}
+              tone="amber"
+              note={`${data.totals.reportsResolved} resolved · avg ${formatAnalyticsMinutes(data.totals.averageResolutionMinutes)}`}
+            />
+          </section>
+
+          <section className="panel analytics-panel">
+            <div className="panel-heading">
+              <div><h2>Daily observations</h2><p>Scheduled samples and measured latency by UTC day</p></div>
+              <Activity size={17} className="timeline-heading-icon" />
+            </div>
+            <div className="table-scroll analytics-table-scroll">
+              <table className="analytics-table" aria-label="Daily monitoring observations">
+                <thead>
+                  <tr>
+                    <th>UTC DATE</th>
+                    <th>SCHEDULED SAMPLES</th>
+                    <th>SUCCESS RATE</th>
+                    <th>SUCCESS / FAILURE / UNKNOWN</th>
+                    <th>AVG LATENCY</th>
+                    <th>P95 LATENCY</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.daily.map((day) => (
+                    <tr key={day.date}>
+                      <td>{formatAnalyticsDate(day.date)}</td>
+                      <td>{day.scheduledSamples}</td>
+                      <td>{formatAnalyticsRate(day.sampleSuccessRate)}</td>
+                      <td>{day.successSamples} / {day.failureSamples} / {day.unknownSamples}</td>
+                      <td>{day.averageLatencyMs === null ? "—" : `${day.averageLatencyMs.toFixed(1)} ms`}</td>
+                      <td>{day.p95LatencyMs === null ? "—" : `${day.p95LatencyMs.toFixed(1)} ms`}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section className="panel analytics-panel analytics-device-panel">
+            <div className="panel-heading">
+              <div><h2>Device performance</h2><p>Availability, incidents and report response by device</p></div>
+              <Network size={17} className="timeline-heading-icon" />
+            </div>
+            {data.devices.length ? (
+              <div className="table-scroll analytics-table-scroll">
+                <table className="analytics-table analytics-device-table" aria-label="Device monitoring performance">
+                  <thead>
+                    <tr>
+                      <th>CAMPUS / DEVICE</th>
+                      <th>SAMPLE SUCCESS</th>
+                      <th>SAMPLES S / F / U</th>
+                      <th>AVG / P95 LATENCY</th>
+                      <th>INCIDENTS / OUTAGE</th>
+                      <th>REPORTS SUBMITTED / RESOLVED</th>
+                      <th>AVG FIRST RESPONSE / RESOLUTION</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.devices.map((device) => (
+                      <tr key={device.deviceId}>
+                        <td><strong>{device.deviceName}</strong><small>{device.campusName}</small></td>
+                        <td>{formatAnalyticsRate(device.sampleSuccessRate)}</td>
+                        <td>{device.successSamples} / {device.failureSamples} / {device.unknownSamples}</td>
+                        <td>
+                          {device.averageLatencyMs === null ? "—" : `${device.averageLatencyMs.toFixed(1)} ms`}
+                          {" / "}
+                          {device.p95LatencyMs === null ? "—" : `${device.p95LatencyMs.toFixed(1)} ms`}
+                          <small>{device.latencySamples} measured samples</small>
+                        </td>
+                        <td>{device.incidentsOpened}<small>{formatAnalyticsMinutes(device.outageMinutes)} outage</small></td>
+                        <td>{device.reportsSubmitted} / {device.reportsResolved}</td>
+                        <td>
+                          {formatAnalyticsMinutes(device.averageFirstResponseMinutes)}
+                          {" / "}
+                          {formatAnalyticsMinutes(device.averageResolutionMinutes)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <EmptyState
+                icon={Network}
+                title="No devices match these filters"
+                description="Try a different campus or device selection."
+              />
+            )}
+          </section>
+          <p className="data-footnote">
+            <ShieldCheck size={14} />
+            Empty sample windows have no success rate. SNMP raw values are not combined because the current inventory does not retain counter/gauge semantics.
+          </p>
+        </>
+      ) : null}
+    </>
   );
 }
 

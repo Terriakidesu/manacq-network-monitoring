@@ -9,6 +9,8 @@ import type {
   IncidentFilters,
   IncidentMutationResult,
   IncidentSummary,
+  MonitoringAnalytics,
+  MonitoringAnalyticsFilters,
   NewCheck,
   NewDevice,
   Overview,
@@ -44,6 +46,7 @@ class FakeRepository implements AppRepository {
   devices: DeviceSummary[] = [];
   incidents: IncidentSummary[] = [];
   events: IncidentEvent[] = [];
+  analytics: MonitoringAnalytics | null = null;
   reports: ProblemReportSummary[] = [];
   reportMessages: ProblemReportMessage[] = [];
 
@@ -164,6 +167,32 @@ class FakeRepository implements AppRepository {
         lastSuccessfulCycleAt: null,
       },
       generatedAt: new Date().toISOString(),
+    };
+  }
+
+  async monitoringAnalytics(
+    filters: MonitoringAnalyticsFilters,
+  ): Promise<MonitoringAnalytics> {
+    return this.analytics ?? {
+      fromDate: filters.fromDate,
+      throughDate: filters.throughDate,
+      dataThrough: filters.to.toISOString(),
+      totals: {
+        devices: 0,
+        scheduledSamples: 0,
+        successSamples: 0,
+        failureSamples: 0,
+        unknownSamples: 0,
+        sampleSuccessRate: null,
+        incidentsOpened: 0,
+        outageMinutes: 0,
+        reportsSubmitted: 0,
+        reportsResolved: 0,
+        averageFirstResponseMinutes: null,
+        averageResolutionMinutes: null,
+      },
+      devices: [],
+      daily: [],
     };
   }
 
@@ -706,6 +735,119 @@ describe("versioned API security and health", () => {
       headers: reporterHeaders,
     });
     expect(reporterAction.status).toBe(403);
+  });
+
+  test("availability analytics validates UTC ranges, authorizes staff, and exports safe CSV", async () => {
+    startApp();
+    const campusId = crypto.randomUUID();
+    const deviceId = crypto.randomUUID();
+    repository.analytics = {
+      fromDate: "2026-11-01",
+      throughDate: "2026-11-19",
+      dataThrough: "2026-11-20T00:00:00.000Z",
+      totals: {
+        devices: 1,
+        scheduledSamples: 3,
+        successSamples: 1,
+        failureSamples: 1,
+        unknownSamples: 1,
+        sampleSuccessRate: 0.5,
+        incidentsOpened: 1,
+        outageMinutes: 18,
+        reportsSubmitted: 2,
+        reportsResolved: 1,
+        averageFirstResponseMinutes: 30,
+        averageResolutionMinutes: 150,
+      },
+      devices: [{
+        deviceId,
+        deviceName: "@SUM(1,1)",
+        campusId,
+        campusName: "=2+2",
+        scheduledSamples: 3,
+        successSamples: 1,
+        failureSamples: 1,
+        unknownSamples: 1,
+        sampleSuccessRate: 0.5,
+        latencySamples: 2,
+        averageLatencyMs: 60,
+        p95LatencyMs: 96,
+        incidentsOpened: 1,
+        outageMinutes: 18,
+        reportsSubmitted: 2,
+        reportsResolved: 1,
+        averageFirstResponseMinutes: 30,
+        averageResolutionMinutes: 150,
+      }],
+      daily: [{
+        date: "2026-11-01",
+        scheduledSamples: 3,
+        successSamples: 1,
+        failureSamples: 1,
+        unknownSamples: 1,
+        sampleSuccessRate: 0.5,
+        averageLatencyMs: 60,
+        p95LatencyMs: 96,
+      }],
+    };
+
+    const staff = await signIn();
+    const staffHeaders = { cookie: `monitor_session=${staff.sessionCookie}` };
+    const summary = await request(
+      `/api/v1/analytics/availability?from=2026-11-01&through=2026-11-19&campusId=${campusId}&deviceId=${deviceId}`,
+      { headers: staffHeaders },
+    );
+    expect(summary.status).toBe(200);
+    expect(await summary.json()).toMatchObject({
+      totals: {
+        scheduledSamples: 3,
+        sampleSuccessRate: 0.5,
+        unknownSamples: 1,
+        reportsSubmitted: 2,
+      },
+      devices: [{ deviceId, p95LatencyMs: 96 }],
+      daily: [{ date: "2026-11-01", scheduledSamples: 3 }],
+    });
+
+    const invalidDate = await request(
+      "/api/v1/analytics/availability?from=2026-02-30&through=2026-03-01",
+      { headers: staffHeaders },
+    );
+    expect(invalidDate.status).toBe(422);
+    const invalidRange = await request(
+      "/api/v1/analytics/availability?from=2025-01-01&through=2026-11-19",
+      { headers: staffHeaders },
+    );
+    expect(invalidRange.status).toBe(422);
+    const futureRange = await request(
+      "/api/v1/analytics/availability?from=2999-01-01&through=2999-01-01",
+      { headers: staffHeaders },
+    );
+    expect(futureRange.status).toBe(422);
+
+    const reporter = await signIn("student");
+    const reporterAccess = await request(
+      "/api/v1/analytics/availability?from=2026-11-01&through=2026-11-19",
+      { headers: { cookie: `monitor_session=${reporter.sessionCookie}` } },
+    );
+    expect(reporterAccess.status).toBe(403);
+    const reporterExport = await request(
+      "/api/v1/exports/availability.csv?from=2026-11-01&through=2026-11-19",
+      { headers: { cookie: `monitor_session=${reporter.sessionCookie}` } },
+    );
+    expect(reporterExport.status).toBe(403);
+
+    const csv = await request(
+      `/api/v1/exports/availability.csv?from=2026-11-01&through=2026-11-19`,
+      { headers: staffHeaders },
+    );
+    expect(csv.status).toBe(200);
+    expect(csv.headers.get("content-type")).toContain("text/csv");
+    expect(csv.headers.get("content-disposition")).toContain("availability-2026-11-01-2026-11-19.csv");
+    const csvText = await csv.text();
+    expect(csvText).toContain('"sample_success_rate_percent"');
+    expect(csvText).toContain("\"'=2+2\"");
+    expect(csvText).toContain("\"'@SUM(1,1)\"");
   });
 
   test("problem reports are scoped to their reporter and hide internal staff notes", async () => {
