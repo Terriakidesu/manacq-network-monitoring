@@ -50,6 +50,8 @@ Probe tests use local TCP, HTTP, DNS and SNMP fixtures. The database migration i
 
 ## Current migration slice
 
-The current implementation includes identity sessions, campus/device inventory, TCP/HTTP/DNS/SNMPv2c checks, observations, a leased worker queue, incident lifecycle, problem reports, analytics/CSV exports, diagnostics, and device/check workflows. Legacy import, an approved retention policy, production service packaging, backups and cutover remain planned work.
+The current implementation includes identity sessions, campus/device inventory, TCP/HTTP/DNS/SNMPv2c checks, observations, a leased worker queue, incident lifecycle, problem reports, analytics/CSV exports, diagnostics, and device/check workflows. The owner confirmed the legacy records were test/dummy data, so no legacy import is planned. An approved retention policy, production service packaging, backups and cutover remain planned work.
 
 Observation cleanup is available as an explicit maintenance command. It previews by default; deletion requires `--apply` and confirmation of the exact target database name. No retention age or automatic schedule is configured.
+
+The analytics load harness requires `TEST_DATABASE_URL` ending in `_test` or `-test` and explicit workload values for devices, checks per device, history days, samples per day, concurrency, and iterations. It creates a synthetic fixture, reports latency percentiles without inventing a pass/fail target, and removes its fixture afterward.

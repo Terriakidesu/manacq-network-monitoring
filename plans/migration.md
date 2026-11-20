@@ -238,6 +238,10 @@ The import tool must:
 
 Do not copy the Goose migration-history table. The new database gets its own migration history.
 
+### Import disposition
+
+The owner confirmed that there is no retained legacy dataset; the legacy records were test/dummy data. Do not connect to or import from the legacy database. Start the new application with a clean schema and explicitly created disposable fixtures. Revisit the importer only if retained historical data are later identified.
+
 ### Observation retention tooling
 
 Do not choose a retention period until expected history and reporting needs are approved. The current maintenance command takes an explicit UTC cutoff, previews by default, and requires both `--apply` and confirmation of the exact target database name to delete. Deletes run in bounded batches and remove observation rows only; check runs, incidents, reports, and audit records are retained. No automatic retention schedule is configured.
@@ -552,6 +556,10 @@ API conventions:
 | **10. Cutover** | Final import, traffic switch and operational verification | Signed-off acceptance checklist |
 
 Build vertical slices: API, database, worker behavior and UI together. Avoid implementing the entire backend before validating that the frontend and real probes work with it.
+
+Phase 8's legacy-import deliverable is waived for the current scope because no retained legacy data exists. The remaining hardening gates still apply; load-test targets must be supplied from the expected fleet and retention policy rather than guessed.
+
+The analytics load harness accepts an explicit workload, requires a disposable `TEST_DATABASE_URL`, and removes its synthetic fixture on completion. Its output is a measurement, not a capacity acceptance threshold.
 
 ---
 
