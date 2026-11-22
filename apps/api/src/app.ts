@@ -8,11 +8,15 @@ import {
 } from "../../../packages/probes/src";
 import type {
   AppRepository,
+  CorrelationQueueFilters,
   IncidentFilters,
+  IncidentStatus,
   MonitoringAnalytics,
   MonitoringAnalyticsFilters,
   NewCheck,
+  ObservationHistoryFilters,
   ProblemReportFilters,
+  ProblemReportState,
   SafeUser,
   UserRole,
 } from "./repository";
@@ -68,15 +72,34 @@ function parseUtcDate(value: string): Date | null {
     : date;
 }
 
+function isValidTimeZone(value: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isUniqueConstraintViolation(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "23505"
+  );
+}
+
 function analyticsFilters(
   fromValue: string,
   throughValue: string,
   campusId?: string,
   deviceId?: string,
+  checkId?: string,
 ): MonitoringAnalyticsFilters | null {
   const from = parseUtcDate(fromValue);
   const through = parseUtcDate(throughValue);
-  if (!from || !through || from > through) return null;
+  if (!from || !through || from > through || (checkId && !deviceId)) return null;
 
   const dayMs = 24 * 60 * 60 * 1_000;
   const dayCount = Math.floor((through.getTime() - from.getTime()) / dayMs) + 1;
@@ -93,6 +116,69 @@ function analyticsFilters(
     throughDate: throughValue,
     ...(campusId ? { campusId } : {}),
     ...(deviceId ? { deviceId } : {}),
+    ...(checkId ? { checkId } : {}),
+  };
+}
+
+function observationHistoryFilters(
+  fromValue: string,
+  throughValue: string,
+  deviceId?: string,
+  campusId?: string,
+  checkId?: string,
+): ObservationHistoryFilters | null {
+  const from = new Date(fromValue);
+  const through = new Date(throughValue);
+  const duration = through.getTime() - from.getTime();
+  if (
+    !Number.isFinite(from.getTime()) ||
+    !Number.isFinite(through.getTime()) ||
+    duration <= 0 ||
+    duration > 7 * 24 * 60 * 60_000 ||
+    through.getTime() > Date.now() ||
+    (!deviceId && !campusId) ||
+    (checkId && !deviceId)
+  ) {
+    return null;
+  }
+  const bucketSeconds = duration <= 60 * 60_000
+    ? 60
+    : duration <= 24 * 60 * 60_000
+      ? 300
+      : 1_800;
+  return {
+    from,
+    through,
+    bucketSeconds,
+    ...(deviceId ? { deviceId } : {}),
+    ...(campusId ? { campusId } : {}),
+    ...(checkId ? { checkId } : {}),
+  };
+}
+
+function correlationQueueFilters(
+  fromValue: string,
+  throughValue: string,
+  view: CorrelationQueueFilters["view"],
+  campusId?: string,
+  deviceId?: string,
+  reportState?: ProblemReportState,
+  incidentStatus?: IncidentStatus,
+  incidentId?: string,
+): CorrelationQueueFilters | null {
+  const analytics = analyticsFilters(fromValue, throughValue, campusId, deviceId);
+  if (!analytics) return null;
+  return {
+    from: analytics.from,
+    through: analytics.to,
+    fromDate: analytics.fromDate,
+    throughDate: analytics.throughDate,
+    view,
+    ...(analytics.campusId ? { campusId: analytics.campusId } : {}),
+    ...(analytics.deviceId ? { deviceId: analytics.deviceId } : {}),
+    ...(reportState ? { reportState } : {}),
+    ...(incidentStatus ? { incidentStatus } : {}),
+    ...(incidentId ? { incidentId } : {}),
   };
 }
 
@@ -281,6 +367,42 @@ const availabilityQuery = t.Object({
   through: t.String({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" }),
   campusId: t.Optional(t.String({ format: "uuid" })),
   deviceId: t.Optional(t.String({ format: "uuid" })),
+  checkId: t.Optional(t.String({ format: "uuid" })),
+});
+
+const observationHistoryQuery = t.Object({
+  from: t.String({ format: "date-time" }),
+  through: t.String({ format: "date-time" }),
+  deviceId: t.Optional(t.String({ format: "uuid" })),
+  campusId: t.Optional(t.String({ format: "uuid" })),
+  checkId: t.Optional(t.String({ format: "uuid" })),
+});
+
+const evidenceQueueQuery = t.Object({
+  from: t.String({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" }),
+  through: t.String({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" }),
+  view: t.Optional(t.Union([
+    t.Literal("review"),
+    t.Literal("linked"),
+    t.Literal("incidents"),
+  ])),
+  campusId: t.Optional(t.String({ format: "uuid" })),
+  deviceId: t.Optional(t.String({ format: "uuid" })),
+  reportState: t.Optional(t.Union([
+    t.Literal("open"),
+    t.Literal("assigned"),
+    t.Literal("in_progress"),
+    t.Literal("waiting_reporter"),
+    t.Literal("awaiting_verification"),
+    t.Literal("resolved"),
+  ])),
+  incidentStatus: t.Optional(t.Union([
+    t.Literal("open"),
+    t.Literal("acknowledged"),
+    t.Literal("recovered"),
+    t.Literal("resolved"),
+  ])),
+  incidentId: t.Optional(t.String({ format: "uuid" })),
 });
 
 export function createApiApp(options: ApiOptions = {}) {
@@ -542,14 +664,76 @@ export function createApiApp(options: ApiOptions = {}) {
           set.status = 403;
           return { error: { code: "FORBIDDEN", message: "Administrator permission required" } };
         }
+        const name = body.name.trim();
         const slug = body.slug.trim().toLowerCase();
+        const timezone = body.timezone.trim();
+        if (!name) {
+          set.status = 422;
+          return { error: { code: "INVALID_NAME", message: "Enter a campus name" } };
+        }
         if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
           set.status = 422;
           return { error: { code: "INVALID_SLUG", message: "Use lowercase letters, numbers and hyphens" } };
         }
-        return await repository.createCampus(body.name.trim(), slug, body.timezone);
+        if (!isValidTimeZone(timezone)) {
+          set.status = 422;
+          return { error: { code: "INVALID_TIMEZONE", message: "Enter a valid IANA time zone, such as UTC or Europe/London" } };
+        }
+        try {
+          return await repository.createCampus(name, slug, timezone);
+        } catch (error) {
+          if (!isUniqueConstraintViolation(error)) throw error;
+          set.status = 409;
+          return { error: { code: "CAMPUS_SLUG_CONFLICT", message: "That campus URL slug is already in use" } };
+        }
       },
       {
+        body: t.Object({
+          name: t.String({ minLength: 1, maxLength: 120 }),
+          slug: t.String({ minLength: 1, maxLength: 80 }),
+          timezone: t.String({ minLength: 1, maxLength: 80 }),
+        }),
+      },
+    )
+    .patch(
+      "/api/v1/campuses/:id",
+      async ({ body, params, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isProtectedRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Administrator permission required" } };
+        }
+        const name = body.name.trim();
+        const slug = body.slug.trim().toLowerCase();
+        const timezone = body.timezone.trim();
+        if (!name) {
+          set.status = 422;
+          return { error: { code: "INVALID_NAME", message: "Enter a campus name" } };
+        }
+        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
+          set.status = 422;
+          return { error: { code: "INVALID_SLUG", message: "Use lowercase letters, numbers and hyphens" } };
+        }
+        if (!isValidTimeZone(timezone)) {
+          set.status = 422;
+          return { error: { code: "INVALID_TIMEZONE", message: "Enter a valid IANA time zone, such as UTC or Europe/London" } };
+        }
+        try {
+          const campus = await repository.updateCampus(params.id, name, slug, timezone);
+          if (!campus) {
+            set.status = 404;
+            return { error: { code: "CAMPUS_NOT_FOUND", message: "Campus not found" } };
+          }
+          return campus;
+        } catch (error) {
+          if (!isUniqueConstraintViolation(error)) throw error;
+          set.status = 409;
+          return { error: { code: "CAMPUS_SLUG_CONFLICT", message: "That campus URL slug is already in use" } };
+        }
+      },
+      {
+        params: t.Object({ id: t.String({ format: "uuid" }) }),
         body: t.Object({
           name: t.String({ minLength: 1, maxLength: 120 }),
           slug: t.String({ minLength: 1, maxLength: 80 }),
@@ -809,6 +993,7 @@ export function createApiApp(options: ApiOptions = {}) {
           query.through,
           query.campusId,
           query.deviceId,
+          query.checkId,
         );
         if (!filters) {
           set.status = 422;
@@ -819,9 +1004,84 @@ export function createApiApp(options: ApiOptions = {}) {
             },
           };
         }
+        if (query.checkId && !(await repository.listChecks(query.deviceId!))
+          .some(({ id }) => id === query.checkId)) {
+          set.status = 422;
+          return { error: { code: "CHECK_DEVICE_MISMATCH", message: "Choose a check on the selected device" } };
+        }
         return await repository.monitoringAnalytics(filters);
       },
       { query: availabilityQuery },
+    )
+    .get(
+      "/api/v1/monitoring/history",
+      async ({ query, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        const filters = observationHistoryFilters(
+          query.from,
+          query.through,
+          query.deviceId,
+          query.campusId,
+          query.checkId,
+        );
+        if (!filters) {
+          set.status = 422;
+          return {
+            error: {
+              code: "INVALID_HISTORY_RANGE",
+              message: "Choose a valid UTC time range of up to seven days ending now or earlier",
+            },
+          };
+        }
+        const result = await repository.observationHistory(filters);
+        if (result.kind === "not_found") {
+          set.status = 404;
+          return { error: { code: "HISTORY_SCOPE_NOT_FOUND", message: "Device or campus not found" } };
+        }
+        if (result.kind === "check_mismatch") {
+          set.status = 422;
+          return { error: { code: "CHECK_DEVICE_MISMATCH", message: "Choose a check on the selected device" } };
+        }
+        return result;
+      },
+      { query: observationHistoryQuery },
+    )
+    .get(
+      "/api/v1/evidence/correlation",
+      async ({ query, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        const filters = correlationQueueFilters(
+          query.from,
+          query.through,
+          query.view ?? "review",
+          query.campusId,
+          query.deviceId,
+          query.reportState,
+          query.incidentStatus,
+          query.incidentId,
+        );
+        if (!filters) {
+          set.status = 422;
+          return {
+            error: {
+              code: "INVALID_EVIDENCE_RANGE",
+              message: "Choose a valid UTC date range of at most 366 days ending today or earlier",
+            },
+          };
+        }
+        return await repository.correlationQueue(filters);
+      },
+      { query: evidenceQueueQuery },
     )
     .get(
       "/api/v1/exports/availability.csv",
@@ -837,6 +1097,7 @@ export function createApiApp(options: ApiOptions = {}) {
           query.through,
           query.campusId,
           query.deviceId,
+          query.checkId,
         );
         if (!filters) {
           set.status = 422;
@@ -846,6 +1107,11 @@ export function createApiApp(options: ApiOptions = {}) {
               message: "Choose a valid UTC date range of at most 366 days ending today or earlier",
             },
           };
+        }
+        if (query.checkId && !(await repository.listChecks(query.deviceId!))
+          .some(({ id }) => id === query.checkId)) {
+          set.status = 422;
+          return { error: { code: "CHECK_DEVICE_MISMATCH", message: "Choose a check on the selected device" } };
         }
         const analytics = await repository.monitoringAnalytics(filters);
         return new Response(availabilityCsv(analytics), {
@@ -915,12 +1181,27 @@ export function createApiApp(options: ApiOptions = {}) {
           return { error: { code: "UNAUTHENTICATED", message: "Sign in to continue" } };
         }
         const startedAt = body.startedAt ? new Date(body.startedAt) : null;
+        const endedAt = body.endedAt ? new Date(body.endedAt) : null;
         if (startedAt && startedAt.getTime() > Date.now() + 5 * 60_000) {
           set.status = 422;
           return {
             error: {
               code: "REPORT_START_TIME_IN_FUTURE",
               message: "The reported problem start time cannot be in the future",
+            },
+          };
+        }
+        if (
+          endedAt &&
+          (!startedAt ||
+            endedAt.getTime() <= startedAt.getTime() ||
+            endedAt.getTime() > Date.now() + 5 * 60_000)
+        ) {
+          set.status = 422;
+          return {
+            error: {
+              code: "INVALID_REPORT_OCCURRENCE_RANGE",
+              message: "Record an end time after the start time, no later than now",
             },
           };
         }
@@ -943,6 +1224,7 @@ export function createApiApp(options: ApiOptions = {}) {
           campusId: body.campusId,
           deviceId: body.deviceId ?? null,
           startedAt,
+          endedAt,
         });
         if (result.kind !== "created") {
           set.status = 422;
@@ -965,6 +1247,7 @@ export function createApiApp(options: ApiOptions = {}) {
           campusId: t.String({ format: "uuid" }),
           deviceId: t.Optional(t.Union([t.String({ format: "uuid" }), t.Null()])),
           startedAt: t.Optional(t.String({ format: "date-time" })),
+          endedAt: t.Optional(t.String({ format: "date-time" })),
         }),
       },
     )
@@ -987,6 +1270,24 @@ export function createApiApp(options: ApiOptions = {}) {
           report,
           ...(staff ? { incidents: await repository.problemReportIncidents(params.id) } : {}),
         };
+      },
+      { params: t.Object({ id: t.String({ format: "uuid" }) }) },
+    )
+    .get(
+      "/api/v1/problem-reports/:id/evidence",
+      async ({ params, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        const evidence = await repository.problemReportEvidence(params.id);
+        if (!evidence) {
+          set.status = 404;
+          return { error: { code: "PROBLEM_REPORT_NOT_FOUND", message: "Problem report not found" } };
+        }
+        return evidence;
       },
       { params: t.Object({ id: t.String({ format: "uuid" }) }) },
     )
@@ -1191,7 +1492,12 @@ export function createApiApp(options: ApiOptions = {}) {
         }
         if (result.kind === "incident_mismatch") {
           set.status = 422;
-          return { error: { code: "INCIDENT_DEVICE_MISMATCH", message: "The incident must belong to this report's device" } };
+          return {
+            error: {
+              code: "INCIDENT_SCOPE_MISMATCH",
+              message: "Link an incident from this report's device, or from its campus when no device was selected",
+            },
+          };
         }
         if (result.kind === "conflict") {
           set.status = 409;
@@ -1206,6 +1512,94 @@ export function createApiApp(options: ApiOptions = {}) {
       {
         params: t.Object({ id: t.String({ format: "uuid" }) }),
         body: t.Object({ incidentId: t.String({ format: "uuid" }) }),
+      },
+    )
+    .delete(
+      "/api/v1/problem-reports/:id/incidents/:incidentId",
+      async ({ params, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        const result = await repository.unlinkProblemReportIncident(
+          params.id,
+          user.id,
+          params.incidentId,
+        );
+        if (result.kind === "not_found") {
+          set.status = 404;
+          return { error: { code: "PROBLEM_REPORT_NOT_FOUND", message: "Problem report not found" } };
+        }
+        if (result.kind === "conflict") {
+          set.status = 409;
+          return { error: { code: "INCIDENT_NOT_LINKED", message: "This incident is not linked to the report" } };
+        }
+        if (result.kind !== "updated") {
+          set.status = 500;
+          return { error: { code: "PROBLEM_REPORT_UPDATE_FAILED", message: "Could not remove the link" } };
+        }
+        return { report: result.report };
+      },
+      {
+        params: t.Object({
+          id: t.String({ format: "uuid" }),
+          incidentId: t.String({ format: "uuid" }),
+        }),
+      },
+    )
+    .post(
+      "/api/v1/problem-reports/:id/incidents/:incidentId/dismiss",
+      async ({ params, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isStaffRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Staff permission required" } };
+        }
+        const result = await repository.dismissProblemReportIncident(
+          params.id,
+          user.id,
+          params.incidentId,
+        );
+        if (result.kind === "not_found") {
+          set.status = 404;
+          return { error: { code: "PROBLEM_REPORT_NOT_FOUND", message: "Problem report not found" } };
+        }
+        if (result.kind === "incident_mismatch") {
+          set.status = 422;
+          return {
+            error: {
+              code: "INCIDENT_NOT_A_SUGGESTION",
+              message: "Only an overlapping same-device or same-campus suggestion can be dismissed",
+            },
+          };
+        }
+        if (result.kind === "conflict") {
+          set.status = 409;
+          return {
+            error: {
+              code: result.reason === "already_linked"
+                ? "INCIDENT_ALREADY_LINKED"
+                : "SUGGESTION_ALREADY_DISMISSED",
+              message: result.reason === "already_linked"
+                ? "Remove the report link instead of dismissing this incident"
+                : "This suggestion was already dismissed",
+            },
+          };
+        }
+        if (result.kind !== "updated") {
+          set.status = 500;
+          return { error: { code: "PROBLEM_REPORT_UPDATE_FAILED", message: "Could not dismiss the suggestion" } };
+        }
+        return { report: result.report };
+      },
+      {
+        params: t.Object({
+          id: t.String({ format: "uuid" }),
+          incidentId: t.String({ format: "uuid" }),
+        }),
       },
     );
 

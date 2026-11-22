@@ -1,9 +1,12 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { createApiApp } from "./app";
+import { suggestRelatedIncidents } from "../../../packages/domain/src/correlation";
 import type {
   AppRepository,
   Campus,
   CheckSummary,
+  CorrelationQueue,
+  CorrelationQueueFilters,
   DeviceSummary,
   IncidentEvent,
   IncidentFilters,
@@ -13,10 +16,13 @@ import type {
   MonitoringAnalyticsFilters,
   NewCheck,
   NewDevice,
+  ObservationHistoryFilters,
+  ObservationHistoryResult,
   Overview,
   AddProblemReportMessageResult,
   ProblemReportFilters,
   ProblemReportIncidentLink,
+  ProblemReportEvidence,
   ProblemReportMessage,
   ProblemReportMutationResult,
   ProblemReportOptions,
@@ -44,11 +50,27 @@ class FakeRepository implements AppRepository {
   sessions = new Map<string, StoredSession>();
   campuses: Campus[] = [];
   devices: DeviceSummary[] = [];
+  checks: CheckSummary[] = [];
   incidents: IncidentSummary[] = [];
   events: IncidentEvent[] = [];
   analytics: MonitoringAnalytics | null = null;
+  analyticsFilters: MonitoringAnalyticsFilters | null = null;
   reports: ProblemReportSummary[] = [];
   reportMessages: ProblemReportMessage[] = [];
+  reportIncidentLinks: Array<{ reportId: string; incidentId: string }> = [];
+  dismissedSuggestions = new Set<string>();
+  correlationFilters: CorrelationQueueFilters | null = null;
+  historyResult: ObservationHistoryResult = {
+    kind: "history",
+    from: "2026-11-22T10:00:00.000Z",
+    through: "2026-11-22T11:00:00.000Z",
+    bucketSeconds: 300,
+    buckets: [],
+    samples: [],
+    samplesTruncated: false,
+    incidents: [],
+    incidentsTruncated: false,
+  };
 
   async ready() {
     return true;
@@ -85,8 +107,21 @@ class FakeRepository implements AppRepository {
   }
 
   async createCampus(name: string, slug: string, timezone: string) {
+    if (this.campuses.some((campus) => campus.slug === slug)) {
+      throw Object.assign(new Error("duplicate slug"), { code: "23505" });
+    }
     const campus = { id: crypto.randomUUID(), name, slug, timezone };
     this.campuses.push(campus);
+    return campus;
+  }
+
+  async updateCampus(id: string, name: string, slug: string, timezone: string) {
+    if (this.campuses.some((campus) => campus.id !== id && campus.slug === slug)) {
+      throw Object.assign(new Error("duplicate slug"), { code: "23505" });
+    }
+    const campus = this.campuses.find((candidate) => candidate.id === id);
+    if (!campus) return null;
+    Object.assign(campus, { name, slug, timezone });
     return campus;
   }
 
@@ -114,15 +149,15 @@ class FakeRepository implements AppRepository {
     return device;
   }
 
-  async listChecks(_deviceId: string): Promise<CheckSummary[]> {
-    return [];
+  async listChecks(deviceId: string): Promise<CheckSummary[]> {
+    return this.checks.filter((check) => check.deviceId === deviceId);
   }
 
   async createCheck(
     deviceId: string,
     input: NewCheck,
   ): Promise<CheckSummary> {
-    return {
+    const check: CheckSummary = {
       id: crypto.randomUUID(),
       deviceId,
       ...input,
@@ -134,6 +169,8 @@ class FakeRepository implements AppRepository {
       unit: null,
       detail: null,
     };
+    this.checks.push(check);
+    return check;
   }
 
   async enqueueManualRun(checkId: string, _userId: string): Promise<RunSummary> {
@@ -173,10 +210,12 @@ class FakeRepository implements AppRepository {
   async monitoringAnalytics(
     filters: MonitoringAnalyticsFilters,
   ): Promise<MonitoringAnalytics> {
+    this.analyticsFilters = filters;
     return this.analytics ?? {
       fromDate: filters.fromDate,
       throughDate: filters.throughDate,
       dataThrough: filters.to.toISOString(),
+      generatedAt: new Date().toISOString(),
       totals: {
         devices: 0,
         scheduledSamples: 0,
@@ -193,6 +232,71 @@ class FakeRepository implements AppRepository {
       },
       devices: [],
       daily: [],
+    };
+  }
+
+  async observationHistory(_filters: ObservationHistoryFilters) {
+    return this.historyResult;
+  }
+
+  async correlationQueue(filters: CorrelationQueueFilters): Promise<CorrelationQueue> {
+    this.correlationFilters = filters;
+    return {
+      view: filters.view,
+      fromDate: filters.fromDate,
+      throughDate: filters.throughDate,
+      reports: [],
+      incidentsWithoutReports: [],
+      truncated: false,
+    };
+  }
+
+  async problemReportEvidence(reportId: string): Promise<ProblemReportEvidence | null> {
+    const report = await this.getProblemReport(reportId, null);
+    if (!report) return null;
+    const linkedIncidents = await this.problemReportIncidents(reportId);
+    const linkedIds = new Set(linkedIncidents.map(({ id }) => id));
+    const dismissed = new Set(
+      [...this.dismissedSuggestions]
+        .filter((key) => key.startsWith(`${reportId}:`))
+        .map((key) => key.slice(reportId.length + 1)),
+    );
+    const suggestions = suggestRelatedIncidents(report, this.incidents)
+      .filter(({ incidentId }) => !linkedIds.has(incidentId));
+    const candidates = this.incidents.filter((incident) =>
+      incident.campusId === report.campusId &&
+      (!report.deviceId || incident.deviceId === report.deviceId),
+    );
+    const start = report.startedAt ? Date.parse(report.startedAt) : Number.NaN;
+    const end = report.endedAt
+      ? Date.parse(report.endedAt)
+      : start + 30 * 60_000;
+    return {
+      report,
+      incidents: [
+        ...linkedIncidents.map((incident) => ({
+          incident,
+          linked: true,
+          dismissed: false,
+          suggestion: null,
+        })),
+        ...suggestions.map((suggestion) => ({
+          incident: candidates.find(({ id }) => id === suggestion.incidentId)!,
+          linked: false,
+          dismissed: dismissed.has(suggestion.incidentId),
+          suggestion,
+        })),
+      ],
+      history: [],
+      bucketSeconds: null,
+      truncated: false,
+      window: Number.isFinite(start) ? {
+        from: new Date(start - 2 * 60 * 60_000).toISOString(),
+        through: new Date(end + 2 * 60 * 60_000).toISOString(),
+        note: report.endedAt
+          ? "Shaded period is the time reported by the user."
+          : "Shaded period is the 30-minute review window after the reported start; the actual end time was not recorded.",
+      } : null,
     };
   }
 
@@ -325,7 +429,25 @@ class FakeRepository implements AppRepository {
   }
 
   async problemReportIncidents(_reportId: string): Promise<ProblemReportIncidentLink[]> {
-    return [];
+    return this.reportIncidentLinks
+      .filter(({ reportId }) => reportId === _reportId)
+      .flatMap(({ incidentId }) => {
+        const incident = this.incidents.find(({ id }) => id === incidentId);
+        if (!incident) return [];
+        return [{
+          id: incident.id,
+          status: incident.status,
+          openedAt: incident.openedAt,
+          recoveredAt: incident.recoveredAt,
+          resolvedAt: incident.resolvedAt,
+          deviceId: incident.deviceId,
+          deviceName: incident.deviceName,
+          campusId: incident.campusId,
+          campusName: incident.campusName,
+          checkKind: incident.checkKind,
+          lastFailureAt: incident.lastFailureAt,
+        }];
+      });
   }
 
   async problemReportMessages(reportId: string, includeInternal: boolean) {
@@ -342,6 +464,7 @@ class FakeRepository implements AppRepository {
     campusId: string;
     deviceId: string | null;
     startedAt: Date | null;
+    endedAt: Date | null;
   }) {
     const campus = this.campuses.find(({ id }) => id === input.campusId);
     if (!campus) return { kind: "invalid_campus" as const };
@@ -374,6 +497,7 @@ class FakeRepository implements AppRepository {
       assignedTo: null,
       assignedToUsername: null,
       startedAt: input.startedAt?.toISOString() ?? null,
+      endedAt: input.endedAt?.toISOString() ?? null,
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
       resolvedAt: null,
@@ -489,10 +613,67 @@ class FakeRepository implements AppRepository {
   async linkProblemReportIncident(
     reportId: string,
     _actorId: string,
-    _incidentId: string,
+    incidentId: string,
   ): Promise<ProblemReportMutationResult> {
     const report = await this.getProblemReport(reportId, null);
-    return report ? { kind: "updated", report } : { kind: "not_found" };
+    if (!report) return { kind: "not_found" };
+    const incident = this.incidents.find(({ id }) => id === incidentId);
+    if (!incident ||
+      incident.campusId !== report.campusId ||
+      (report.deviceId ? incident.deviceId !== report.deviceId : false)) {
+      return { kind: "incident_mismatch" };
+    }
+    if (this.reportIncidentLinks.some((link) => link.reportId === reportId && link.incidentId === incidentId)) {
+      return { kind: "conflict", reason: "already_linked" };
+    }
+    this.reportIncidentLinks.push({ reportId, incidentId });
+    return { kind: "updated", report };
+  }
+
+  async unlinkProblemReportIncident(
+    reportId: string,
+    _actorId: string,
+    incidentId: string,
+  ): Promise<ProblemReportMutationResult> {
+    const report = await this.getProblemReport(reportId, null);
+    if (!report) return { kind: "not_found" };
+    const index = this.reportIncidentLinks.findIndex((link) =>
+      link.reportId === reportId && link.incidentId === incidentId,
+    );
+    if (index < 0) return { kind: "conflict", reason: "not_linked" };
+    this.reportIncidentLinks.splice(index, 1);
+    return { kind: "updated", report };
+  }
+
+  async dismissProblemReportIncident(
+    reportId: string,
+    _actorId: string,
+    incidentId: string,
+  ): Promise<ProblemReportMutationResult> {
+    const report = await this.getProblemReport(reportId, null);
+    if (!report) return { kind: "not_found" };
+    const incident = this.incidents.find(({ id }) => id === incidentId);
+    if (!incident || !report.startedAt ||
+      incident.campusId !== report.campusId ||
+      (report.deviceId ? incident.deviceId !== report.deviceId : false)) {
+      return { kind: "incident_mismatch" };
+    }
+    const reportStart = Date.parse(report.startedAt);
+    const reportEnd = report.endedAt
+      ? Date.parse(report.endedAt)
+      : reportStart + 30 * 60_000;
+    const incidentStart = Date.parse(incident.openedAt);
+    const incidentEnd = Date.parse(incident.recoveredAt ?? incident.resolvedAt ?? new Date().toISOString());
+    if (Math.min(reportEnd, incidentEnd) <= Math.max(reportStart, incidentStart)) {
+      return { kind: "incident_mismatch" };
+    }
+    if (this.reportIncidentLinks.some((link) => link.reportId === reportId && link.incidentId === incidentId)) {
+      return { kind: "conflict", reason: "already_linked" };
+    }
+    const key = `${reportId}:${incidentId}`;
+    if (this.dismissedSuggestions.has(key)) return { kind: "conflict", reason: "already_dismissed" };
+    this.dismissedSuggestions.add(key);
+    return { kind: "updated", report };
   }
 }
 
@@ -651,6 +832,95 @@ describe("versioned API security and health", () => {
     expect(repository.campuses).toHaveLength(1);
   });
 
+  test("campus settings validate input and allow administrators to update campuses", async () => {
+    startApp();
+    const admin = await signIn();
+    const adminHeaders = {
+      cookie: `monitor_session=${admin.sessionCookie}; monitor_csrf=${admin.csrfCookie}`,
+      "x-csrf-token": admin.csrfCookie,
+    };
+    const created = await request("/api/v1/campuses", {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "North", slug: "north", timezone: "UTC" }),
+    });
+    const firstCampus = (await created.json()) as Campus;
+    const duplicateCreate = await request("/api/v1/campuses", {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "Another North", slug: "north", timezone: "UTC" }),
+    });
+    expect(duplicateCreate.status).toBe(409);
+    expect(await duplicateCreate.json()).toMatchObject({
+      error: { code: "CAMPUS_SLUG_CONFLICT" },
+    });
+
+    const second = await request("/api/v1/campuses", {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "South", slug: "south", timezone: "UTC" }),
+    });
+    const secondCampus = (await second.json()) as Campus;
+
+    const invalidTimezone = await request(`/api/v1/campuses/${firstCampus.id}`, {
+      method: "PATCH",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "North", slug: "north", timezone: "Narnia/Nowhere" }),
+    });
+    expect(invalidTimezone.status).toBe(422);
+    expect(await invalidTimezone.json()).toMatchObject({
+      error: { code: "INVALID_TIMEZONE" },
+    });
+
+    const missingCsrf = await request(`/api/v1/campuses/${firstCampus.id}`, {
+      method: "PATCH",
+      headers: { cookie: `monitor_session=${admin.sessionCookie}` },
+      body: JSON.stringify({ name: "North", slug: "north", timezone: "UTC" }),
+    });
+    expect(missingCsrf.status).toBe(403);
+
+    const conflictingSlug = await request(`/api/v1/campuses/${secondCampus.id}`, {
+      method: "PATCH",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "South", slug: "north", timezone: "UTC" }),
+    });
+    expect(conflictingSlug.status).toBe(409);
+    expect(await conflictingSlug.json()).toMatchObject({
+      error: { code: "CAMPUS_SLUG_CONFLICT" },
+    });
+
+    const updated = await request(`/api/v1/campuses/${firstCampus.id}`, {
+      method: "PATCH",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "North Campus", slug: "north-campus", timezone: "Europe/London" }),
+    });
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject({
+      id: firstCampus.id,
+      name: "North Campus",
+      slug: "north-campus",
+      timezone: "Europe/London",
+    });
+
+    const missing = await request(`/api/v1/campuses/${crypto.randomUUID()}`, {
+      method: "PATCH",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "Missing", slug: "missing", timezone: "UTC" }),
+    });
+    expect(missing.status).toBe(404);
+
+    const reporter = await signIn("student");
+    const forbidden = await request(`/api/v1/campuses/${firstCampus.id}`, {
+      method: "PATCH",
+      headers: {
+        cookie: `monitor_session=${reporter.sessionCookie}; monitor_csrf=${reporter.csrfCookie}`,
+        "x-csrf-token": reporter.csrfCookie,
+      },
+      body: JSON.stringify({ name: "Not allowed", slug: "north-campus", timezone: "UTC" }),
+    });
+    expect(forbidden.status).toBe(403);
+  });
+
   test("login errors do not distinguish unknown usernames from bad passwords", async () => {
     startApp();
     const unknown = await signIn("missing");
@@ -758,6 +1028,7 @@ describe("versioned API security and health", () => {
       fromDate: "2026-11-01",
       throughDate: "2026-11-19",
       dataThrough: "2026-11-20T00:00:00.000Z",
+      generatedAt: "2026-11-20T00:00:05.000Z",
       totals: {
         devices: 1,
         scheduledSamples: 3,
@@ -821,6 +1092,28 @@ describe("versioned API security and health", () => {
       devices: [{ deviceId, p95LatencyMs: 96 }],
       daily: [{ date: "2026-11-01", scheduledSamples: 3 }],
     });
+    const check = await repository.createCheck(deviceId, {
+      kind: "http",
+      target: { host: "status.example.test", path: "/" },
+      intervalSeconds: 60,
+      timeoutMs: 1_000,
+    });
+    const checkSummary = await request(
+      `/api/v1/analytics/availability?from=2026-11-01&through=2026-11-19&deviceId=${deviceId}&checkId=${check.id}`,
+      { headers: staffHeaders },
+    );
+    expect(checkSummary.status).toBe(200);
+    expect(repository.analyticsFilters).toMatchObject({ deviceId, checkId: check.id });
+    const checkWithoutDevice = await request(
+      `/api/v1/analytics/availability?from=2026-11-01&through=2026-11-19&checkId=${check.id}`,
+      { headers: staffHeaders },
+    );
+    expect(checkWithoutDevice.status).toBe(422);
+    const mismatchedCheck = await request(
+      `/api/v1/analytics/availability?from=2026-11-01&through=2026-11-19&deviceId=${deviceId}&checkId=${crypto.randomUUID()}`,
+      { headers: staffHeaders },
+    );
+    expect(mismatchedCheck.status).toBe(422);
 
     const invalidDate = await request(
       "/api/v1/analytics/availability?from=2026-02-30&through=2026-03-01",
@@ -861,6 +1154,276 @@ describe("versioned API security and health", () => {
     expect(csvText).toContain('"sample_success_rate_percent"');
     expect(csvText).toContain("\"'=2+2\"");
     expect(csvText).toContain("\"'@SUM(1,1)\"");
+  });
+
+  test("history and correlation queries are bounded and staff-only", async () => {
+    startApp();
+    const now = new Date();
+    const from = new Date(now.getTime() - 60 * 60_000).toISOString();
+    const through = new Date(now.getTime() - 1_000).toISOString();
+    const deviceId = crypto.randomUUID();
+    const checkId = crypto.randomUUID();
+    repository.historyResult = {
+      kind: "history",
+      from,
+      through,
+      bucketSeconds: 60,
+      buckets: [{
+        bucketStart: from,
+        successSamples: 1,
+        failureSamples: 1,
+        unknownSamples: 0,
+        scheduledSamples: 2,
+        manualSamples: 0,
+        sampleCount: 2,
+        averageLatencyMs: 22,
+        p95LatencyMs: 35,
+      }],
+      samples: [{
+        observedAt: from,
+        checkId,
+        checkKind: "http",
+        result: "failure",
+        source: "scheduled",
+        latencyMs: 22,
+        detail: "HTTP status 503",
+      }],
+      samplesTruncated: false,
+      incidents: [],
+      incidentsTruncated: false,
+    };
+    const staff = await signIn();
+    const staffHeaders = { cookie: `monitor_session=${staff.sessionCookie}` };
+    const history = await request(
+      `/api/v1/monitoring/history?deviceId=${deviceId}&checkId=${checkId}&from=${encodeURIComponent(from)}&through=${encodeURIComponent(through)}`,
+      { headers: staffHeaders },
+    );
+    expect(history.status).toBe(200);
+    expect(await history.json()).toMatchObject({
+      kind: "history",
+      bucketSeconds: 60,
+      buckets: [{ successSamples: 1, failureSamples: 1, averageLatencyMs: 22 }],
+      samples: [{ checkKind: "http", detail: "HTTP status 503" }],
+    });
+
+    const reversed = await request(
+      `/api/v1/monitoring/history?deviceId=${deviceId}&from=${encodeURIComponent(through)}&through=${encodeURIComponent(from)}`,
+      { headers: staffHeaders },
+    );
+    expect(reversed.status).toBe(422);
+    const tooLong = await request(
+      `/api/v1/monitoring/history?deviceId=${deviceId}&from=${encodeURIComponent(new Date(now.getTime() - 8 * 24 * 60 * 60_000).toISOString())}&through=${encodeURIComponent(through)}`,
+      { headers: staffHeaders },
+    );
+    expect(tooLong.status).toBe(422);
+    const missingScope = await request(
+      `/api/v1/monitoring/history?from=${encodeURIComponent(from)}&through=${encodeURIComponent(through)}`,
+      { headers: staffHeaders },
+    );
+    expect(missingScope.status).toBe(422);
+
+    const today = new Date().toISOString().slice(0, 10);
+    const queue = await request(
+      `/api/v1/evidence/correlation?from=${today}&through=${today}&view=review`,
+      { headers: staffHeaders },
+    );
+    expect(queue.status).toBe(200);
+    expect(await queue.json()).toMatchObject({ view: "review", reports: [], truncated: false });
+    const linkedQueue = await request(
+      `/api/v1/evidence/correlation?from=${today}&through=${today}&view=linked&reportState=in_progress&incidentStatus=recovered&incidentId=${crypto.randomUUID()}`,
+      { headers: staffHeaders },
+    );
+    expect(linkedQueue.status).toBe(200);
+    expect(repository.correlationFilters).toMatchObject({
+      view: "linked",
+      reportState: "in_progress",
+      incidentStatus: "recovered",
+    });
+    expect(repository.correlationFilters?.incidentId).toBeTruthy();
+
+    const student = await signIn("student");
+    const studentHeaders = { cookie: `monitor_session=${student.sessionCookie}` };
+    expect((await request(
+      `/api/v1/monitoring/history?deviceId=${deviceId}&from=${encodeURIComponent(from)}&through=${encodeURIComponent(through)}`,
+      { headers: studentHeaders },
+    )).status).toBe(403);
+    expect((await request(
+      `/api/v1/evidence/correlation?from=${today}&through=${today}`,
+      { headers: studentHeaders },
+    )).status).toBe(403);
+  });
+
+  test("staff can confirm, remove, and dismiss report evidence links", async () => {
+    startApp();
+    const campus = {
+      id: crypto.randomUUID(),
+      name: "North Campus",
+      slug: "north",
+      timezone: "UTC",
+    };
+    repository.campuses.push(campus);
+    const device = await repository.createDevice({
+      campusId: campus.id,
+      name: "Library access point",
+      hostname: "ap.example.test",
+    });
+    const now = Date.now();
+    const startedAt = new Date(now - 25 * 60_000);
+    const endedAt = new Date(now - 5 * 60_000);
+    const reporter = await signIn("student");
+    const reporterHeaders = {
+      cookie: `monitor_session=${reporter.sessionCookie}; monitor_csrf=${reporter.csrfCookie}`,
+      "x-csrf-token": reporter.csrfCookie,
+    };
+    const created = await request("/api/v1/problem-reports", {
+      method: "POST",
+      headers: reporterHeaders,
+      body: JSON.stringify({
+        subject: "Wi-Fi drops in the library",
+        description: "Connection drops during class.",
+        categoryKey: "connectivity",
+        campusId: campus.id,
+        deviceId: device.id,
+        startedAt: startedAt.toISOString(),
+        endedAt: endedAt.toISOString(),
+      }),
+    });
+    expect(created.status).toBe(201);
+    const { report } = await created.json() as { report: ProblemReportSummary };
+    expect(report).toMatchObject({
+      deviceId: device.id,
+      startedAt: startedAt.toISOString(),
+      endedAt: endedAt.toISOString(),
+    });
+    const equalOccurrenceRange = await request("/api/v1/problem-reports", {
+      method: "POST",
+      headers: reporterHeaders,
+      body: JSON.stringify({
+        subject: "Invalid zero-length report",
+        description: "The end time must be after its start.",
+        categoryKey: "connectivity",
+        campusId: campus.id,
+        deviceId: device.id,
+        startedAt: startedAt.toISOString(),
+        endedAt: startedAt.toISOString(),
+      }),
+    });
+    expect(equalOccurrenceRange.status).toBe(422);
+    const unknownOccurrenceReportResponse = await request("/api/v1/problem-reports", {
+      method: "POST",
+      headers: reporterHeaders,
+      body: JSON.stringify({
+        subject: "Intermittent connection issue",
+        description: "I do not know when it started.",
+        categoryKey: "connectivity",
+        campusId: campus.id,
+        deviceId: device.id,
+      }),
+    });
+    expect(unknownOccurrenceReportResponse.status).toBe(201);
+    const unknownOccurrenceReport = await unknownOccurrenceReportResponse.json() as {
+      report: ProblemReportSummary;
+    };
+
+    const incidentId = crypto.randomUUID();
+    repository.incidents.push({
+      id: incidentId,
+      checkId: crypto.randomUUID(),
+      checkKind: "http",
+      deviceId: device.id,
+      deviceName: device.name,
+      deviceHostname: device.hostname,
+      campusId: campus.id,
+      campusName: campus.name,
+      status: "recovered",
+      openedAt: new Date(now - 20 * 60_000).toISOString(),
+      acknowledgedAt: null,
+      acknowledgedBy: null,
+      recoveredAt: new Date(now - 10 * 60_000).toISOString(),
+      resolvedAt: null,
+      lastFailureAt: new Date(now - 11 * 60_000).toISOString(),
+    });
+    const staff = await signIn();
+    const staffHeaders = {
+      cookie: `monitor_session=${staff.sessionCookie}; monitor_csrf=${staff.csrfCookie}`,
+      "x-csrf-token": staff.csrfCookie,
+    };
+    const unknownOccurrenceEvidence = await request(
+      `/api/v1/problem-reports/${unknownOccurrenceReport.report.id}/evidence`,
+      { headers: staffHeaders },
+    );
+    expect(await unknownOccurrenceEvidence.json()).toMatchObject({
+      incidents: [],
+      history: [],
+      bucketSeconds: null,
+      window: null,
+    });
+    const evidence = await request(`/api/v1/problem-reports/${report.id}/evidence`, {
+      headers: staffHeaders,
+    });
+    expect(evidence.status).toBe(200);
+    expect(await evidence.json()).toMatchObject({
+      incidents: [{
+        incident: { id: incidentId },
+        linked: false,
+        suggestion: { scope: "device", overlapMinutes: 10 },
+      }],
+      window: { note: "Shaded period is the time reported by the user." },
+    });
+
+    const link = await request(`/api/v1/problem-reports/${report.id}/incidents`, {
+      method: "POST",
+      headers: staffHeaders,
+      body: JSON.stringify({ incidentId }),
+    });
+    expect(link.status).toBe(200);
+    expect(repository.reportIncidentLinks).toEqual([{ reportId: report.id, incidentId }]);
+    const duplicate = await request(`/api/v1/problem-reports/${report.id}/incidents`, {
+      method: "POST",
+      headers: staffHeaders,
+      body: JSON.stringify({ incidentId }),
+    });
+    expect(duplicate.status).toBe(409);
+
+    const unlink = await request(`/api/v1/problem-reports/${report.id}/incidents/${incidentId}`, {
+      method: "DELETE",
+      headers: staffHeaders,
+    });
+    expect(unlink.status).toBe(200);
+    expect(repository.reportIncidentLinks).toHaveLength(0);
+
+    const missingCsrf = await request(
+      `/api/v1/problem-reports/${report.id}/incidents/${incidentId}/dismiss`,
+      { method: "POST", headers: { cookie: `monitor_session=${staff.sessionCookie}` } },
+    );
+    expect(missingCsrf.status).toBe(403);
+    const dismiss = await request(
+      `/api/v1/problem-reports/${report.id}/incidents/${incidentId}/dismiss`,
+      { method: "POST", headers: staffHeaders },
+    );
+    expect(dismiss.status).toBe(200);
+    expect(repository.dismissedSuggestions.has(`${report.id}:${incidentId}`)).toBe(true);
+    const repeatDismiss = await request(
+      `/api/v1/problem-reports/${report.id}/incidents/${incidentId}/dismiss`,
+      { method: "POST", headers: staffHeaders },
+    );
+    expect(repeatDismiss.status).toBe(409);
+    const dismissedEvidence = await request(`/api/v1/problem-reports/${report.id}/evidence`, {
+      headers: staffHeaders,
+    });
+    expect(await dismissedEvidence.json()).toMatchObject({
+      incidents: [{
+        incident: { id: incidentId },
+        linked: false,
+        dismissed: true,
+        suggestion: { scope: "device" },
+      }],
+    });
+
+    const reporterEvidence = await request(`/api/v1/problem-reports/${report.id}/evidence`, {
+      headers: { cookie: `monitor_session=${reporter.sessionCookie}` },
+    });
+    expect(reporterEvidence.status).toBe(403);
   });
 
   test("problem reports are scoped to their reporter and hide internal staff notes", async () => {

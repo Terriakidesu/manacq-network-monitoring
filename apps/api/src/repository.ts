@@ -1,5 +1,9 @@
 import type { Sql } from "postgres";
 import { aggregateDeviceHealth, type CheckHealth, type HealthState } from "../../../packages/domain/src/health";
+import {
+  suggestRelatedIncidents,
+  type IncidentSuggestion,
+} from "../../../packages/domain/src/correlation";
 import { parseProbeTarget } from "../../../packages/probes/src";
 
 export type UserRole = "reporter" | "agent" | "network_admin" | "system_admin";
@@ -181,8 +185,14 @@ export interface ProblemReportIncidentLink {
   id: string;
   status: IncidentStatus;
   openedAt: string;
+  recoveredAt: string | null;
+  resolvedAt: string | null;
   deviceId: string;
   deviceName: string;
+  campusId: string;
+  campusName: string;
+  checkKind: CheckSummary["kind"];
+  lastFailureAt: string;
 }
 
 export interface ProblemReportSummary {
@@ -204,6 +214,7 @@ export interface ProblemReportSummary {
   assignedTo: string | null;
   assignedToUsername: string | null;
   startedAt: string | null;
+  endedAt: string | null;
   createdAt: string;
   updatedAt: string;
   resolvedAt: string | null;
@@ -230,7 +241,13 @@ export type ProblemReportMutationResult =
   | { kind: "not_found" }
   | {
       kind: "conflict";
-      reason: "invalid_transition" | "missing_assignee" | "resolved" | "already_linked";
+      reason:
+        | "invalid_transition"
+        | "missing_assignee"
+        | "resolved"
+        | "already_linked"
+        | "already_dismissed"
+        | "not_linked";
     }
   | { kind: "invalid_assignee" }
   | { kind: "invalid_priority" }
@@ -251,6 +268,7 @@ export interface MonitoringAnalyticsFilters {
   throughDate: string;
   campusId?: string;
   deviceId?: string;
+  checkId?: string;
 }
 
 export interface MonitoringAnalyticsDevice {
@@ -304,9 +322,107 @@ export interface MonitoringAnalytics {
   fromDate: string;
   throughDate: string;
   dataThrough: string;
+  generatedAt: string;
   totals: MonitoringAnalyticsTotals;
   devices: MonitoringAnalyticsDevice[];
   daily: MonitoringAnalyticsDay[];
+}
+
+export interface ObservationHistoryBucket {
+  bucketStart: string;
+  successSamples: number;
+  failureSamples: number;
+  unknownSamples: number;
+  scheduledSamples: number;
+  manualSamples: number;
+  sampleCount: number;
+  averageLatencyMs: number | null;
+  p95LatencyMs: number | null;
+}
+
+export interface ObservationHistorySample {
+  observedAt: string;
+  checkId: string;
+  checkKind: CheckSummary["kind"];
+  result: "success" | "failure" | "unknown";
+  source: "scheduled" | "manual";
+  latencyMs: number | null;
+  detail: string | null;
+}
+
+export interface ObservationHistoryFilters {
+  deviceId?: string;
+  campusId?: string;
+  checkId?: string;
+  from: Date;
+  through: Date;
+  bucketSeconds: number;
+}
+
+export type ObservationHistoryResult =
+  | { kind: "not_found" | "check_mismatch" }
+  | {
+      kind: "history";
+      from: string;
+      through: string;
+      bucketSeconds: number;
+      buckets: ObservationHistoryBucket[];
+      samples: ObservationHistorySample[];
+      samplesTruncated: boolean;
+      incidents: ProblemReportIncidentLink[];
+      incidentsTruncated: boolean;
+    };
+
+export interface CorrelationQueueFilters {
+  from: Date;
+  through: Date;
+  fromDate: string;
+  throughDate: string;
+  campusId?: string;
+  deviceId?: string;
+  reportState?: ProblemReportState;
+  incidentStatus?: IncidentStatus;
+  incidentId?: string;
+  view: "review" | "linked" | "incidents";
+}
+
+export interface CorrelationQueueReport {
+  id: string;
+  reference: string;
+  subject: string;
+  campusId: string;
+  campusName: string;
+  deviceId: string | null;
+  deviceName: string | null;
+  state: ProblemReportState;
+  startedAt: string | null;
+  endedAt: string | null;
+  createdAt: string;
+  linkedIncidents: ProblemReportIncidentLink[];
+  suggestions: Array<IncidentSuggestion & { incident: ProblemReportIncidentLink }>;
+}
+
+export interface CorrelationQueue {
+  view: CorrelationQueueFilters["view"];
+  fromDate: string;
+  throughDate: string;
+  reports: CorrelationQueueReport[];
+  incidentsWithoutReports: ProblemReportIncidentLink[];
+  truncated: boolean;
+}
+
+export interface ProblemReportEvidence {
+  report: ProblemReportSummary;
+  incidents: Array<{
+    incident: ProblemReportIncidentLink;
+    linked: boolean;
+    dismissed: boolean;
+    suggestion: IncidentSuggestion | null;
+  }>;
+  history: ObservationHistoryBucket[];
+  bucketSeconds: number | null;
+  truncated: boolean;
+  window: { from: string; through: string; note: string } | null;
 }
 
 export interface AppRepository {
@@ -318,6 +434,7 @@ export interface AppRepository {
   deleteSession(tokenHash: string): Promise<void>;
   listCampuses(): Promise<Campus[]>;
   createCampus(name: string, slug: string, timezone: string): Promise<Campus>;
+  updateCampus(id: string, name: string, slug: string, timezone: string): Promise<Campus | null>;
   listDevices(): Promise<DeviceSummary[]>;
   createDevice(input: NewDevice): Promise<DeviceSummary>;
   listChecks(deviceId: string): Promise<CheckSummary[]>;
@@ -335,6 +452,9 @@ export interface AppRepository {
     detail: string | null,
   ): Promise<IncidentMutationResult>;
   monitoringAnalytics(filters: MonitoringAnalyticsFilters): Promise<MonitoringAnalytics>;
+  observationHistory(filters: ObservationHistoryFilters): Promise<ObservationHistoryResult>;
+  correlationQueue(filters: CorrelationQueueFilters): Promise<CorrelationQueue>;
+  problemReportEvidence(reportId: string): Promise<ProblemReportEvidence | null>;
   problemReportOptions(isStaff: boolean): Promise<ProblemReportOptions>;
   listProblemReports(
     reporterId: string | null,
@@ -354,6 +474,7 @@ export interface AppRepository {
     campusId: string;
     deviceId: string | null;
     startedAt: Date | null;
+    endedAt: Date | null;
   }): Promise<CreateProblemReportResult>;
   addProblemReportMessage(
     reportId: string,
@@ -378,6 +499,16 @@ export interface AppRepository {
     assignedTo: string | null,
   ): Promise<ProblemReportMutationResult>;
   linkProblemReportIncident(
+    reportId: string,
+    actorId: string,
+    incidentId: string,
+  ): Promise<ProblemReportMutationResult>;
+  unlinkProblemReportIncident(
+    reportId: string,
+    actorId: string,
+    incidentId: string,
+  ): Promise<ProblemReportMutationResult>;
+  dismissProblemReportIncident(
     reportId: string,
     actorId: string,
     incidentId: string,
@@ -459,6 +590,7 @@ interface ProblemReportRow {
   assigned_to: string | null;
   assigned_to_username: string | null;
   started_at: Date | null;
+  ended_at: Date | null;
   created_at: Date;
   updated_at: Date;
   resolved_at: Date | null;
@@ -537,6 +669,7 @@ function mapProblemReport(row: ProblemReportRow): ProblemReportSummary {
     assignedTo: row.assigned_to,
     assignedToUsername: row.assigned_to_username,
     startedAt: row.started_at?.toISOString() ?? null,
+    endedAt: row.ended_at?.toISOString() ?? null,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
     resolvedAt: row.resolved_at?.toISOString() ?? null,
@@ -563,7 +696,7 @@ const problemReportSelect = `
     r.subject, r.description, r.category_key, category.label AS category_label,
     r.campus_id, campus.name AS campus_name, r.device_id, device.name AS device_name,
     r.state, r.priority_key, priority.label AS priority_label,
-    r.assigned_to, assignee.username AS assigned_to_username, r.started_at,
+    r.assigned_to, assignee.username AS assigned_to_username, r.started_at, r.ended_at,
     r.created_at, r.updated_at, r.resolved_at, r.first_response_at,
     r.response_due_at, r.resolution_due_at,
     CASE
@@ -618,6 +751,50 @@ function mapIncident(row: IncidentRow): IncidentSummary {
 function sampleSuccessRate(successes: number, failures: number): number | null {
   const knownSamples = successes + failures;
   return knownSamples === 0 ? null : successes / knownSamples;
+}
+
+interface ProblemReportIncidentLinkRow {
+  id: string;
+  status: IncidentStatus;
+  opened_at: Date;
+  recovered_at: Date | null;
+  resolved_at: Date | null;
+  device_id: string;
+  device_name: string;
+  campus_id: string;
+  campus_name: string;
+  check_kind: CheckSummary["kind"];
+  last_failure_at: Date;
+}
+
+function mapProblemReportIncidentLink(
+  row: ProblemReportIncidentLinkRow,
+): ProblemReportIncidentLink {
+  return {
+    id: row.id,
+    status: row.status,
+    openedAt: row.opened_at.toISOString(),
+    recoveredAt: row.recovered_at?.toISOString() ?? null,
+    resolvedAt: row.resolved_at?.toISOString() ?? null,
+    deviceId: row.device_id,
+    deviceName: row.device_name,
+    campusId: row.campus_id,
+    campusName: row.campus_name,
+    checkKind: row.check_kind,
+    lastFailureAt: row.last_failure_at.toISOString(),
+  };
+}
+
+function mapJsonProblemReportIncident(
+  incident: ProblemReportIncidentLink,
+): ProblemReportIncidentLink {
+  return {
+    ...incident,
+    openedAt: new Date(incident.openedAt).toISOString(),
+    recoveredAt: incident.recoveredAt ? new Date(incident.recoveredAt).toISOString() : null,
+    resolvedAt: incident.resolvedAt ? new Date(incident.resolvedAt).toISOString() : null,
+    lastFailureAt: new Date(incident.lastFailureAt).toISOString(),
+  };
 }
 
 function mapDevice(row: DeviceRow, now = new Date()): DeviceSummary {
@@ -712,6 +889,16 @@ export class PostgresRepository implements AppRepository {
       RETURNING id, name, slug, timezone
     `;
     return rows[0]!;
+  }
+
+  async updateCampus(id: string, name: string, slug: string, timezone: string): Promise<Campus | null> {
+    const rows = await this.sql<Campus[]>`
+      UPDATE campuses
+      SET name = ${name}, slug = ${slug}, timezone = ${timezone}
+      WHERE id = ${id}
+      RETURNING id, name, slug, timezone
+    `;
+    return rows[0] ?? null;
   }
 
   private async deviceRows(): Promise<DeviceRow[]> {
@@ -1037,6 +1224,7 @@ export class PostgresRepository implements AppRepository {
   ): Promise<MonitoringAnalytics> {
     const campusId = filters.campusId ?? null;
     const deviceId = filters.deviceId ?? null;
+    const checkId = filters.checkId ?? null;
     const [deviceRows, reportTotalsRows, dailyRows] = await Promise.all([
       this.sql<MonitoringAnalyticsDeviceRow[]>`
         WITH filtered_devices AS (
@@ -1062,6 +1250,7 @@ export class PostgresRepository implements AppRepository {
           WHERE o.source = 'scheduled'
             AND o.observed_at >= ${filters.from}
             AND o.observed_at < ${filters.to}
+            AND (${checkId}::uuid IS NULL OR ch.id = ${checkId}::uuid)
           GROUP BY ch.device_id
         ),
         incident_stats AS (
@@ -1084,6 +1273,7 @@ export class PostgresRepository implements AppRepository {
           JOIN filtered_devices fd ON fd.id = ch.device_id
           WHERE incident.opened_at < ${filters.to}
             AND coalesce(incident.recovered_at, incident.resolved_at, ${filters.to}) > ${filters.from}
+            AND (${checkId}::uuid IS NULL OR incident.check_id = ${checkId}::uuid)
           GROUP BY ch.device_id
         ),
         report_stats AS (
@@ -1115,8 +1305,12 @@ export class PostgresRepository implements AppRepository {
           coalesce(observation.success_samples, 0)::int AS success_samples,
           coalesce(observation.failure_samples, 0)::int AS failure_samples,
           coalesce(observation.unknown_samples, 0)::int AS unknown_samples,
-          coalesce(observation.latency_samples, 0)::int AS latency_samples,
-          observation.average_latency_ms, observation.p95_latency_ms,
+           CASE WHEN ${checkId}::uuid IS NULL THEN 0
+             ELSE coalesce(observation.latency_samples, 0)::int END AS latency_samples,
+           CASE WHEN ${checkId}::uuid IS NULL THEN NULL
+             ELSE observation.average_latency_ms END AS average_latency_ms,
+           CASE WHEN ${checkId}::uuid IS NULL THEN NULL
+             ELSE observation.p95_latency_ms END AS p95_latency_ms,
           coalesce(incident.incidents_opened, 0)::int AS incidents_opened,
           coalesce(incident.outage_minutes, 0)::float8 AS outage_minutes,
           coalesce(report.reports_submitted, 0)::int AS reports_submitted,
@@ -1177,6 +1371,7 @@ export class PostgresRepository implements AppRepository {
             AND o.observed_at < ${filters.to}
             AND (${campusId}::uuid IS NULL OR d.campus_id = ${campusId}::uuid)
             AND (${deviceId}::uuid IS NULL OR d.id = ${deviceId}::uuid)
+            AND (${checkId}::uuid IS NULL OR ch.id = ${checkId}::uuid)
           GROUP BY 1
         )
         SELECT calendar.date,
@@ -1184,7 +1379,10 @@ export class PostgresRepository implements AppRepository {
           coalesce(observation.success_samples, 0)::int AS success_samples,
           coalesce(observation.failure_samples, 0)::int AS failure_samples,
           coalesce(observation.unknown_samples, 0)::int AS unknown_samples,
-          observation.average_latency_ms, observation.p95_latency_ms
+          CASE WHEN ${checkId}::uuid IS NULL THEN NULL
+            ELSE observation.average_latency_ms END AS average_latency_ms,
+          CASE WHEN ${checkId}::uuid IS NULL THEN NULL
+            ELSE observation.p95_latency_ms END AS p95_latency_ms
         FROM calendar_days calendar
         LEFT JOIN daily_observations observation USING (date)
         ORDER BY calendar.date
@@ -1229,6 +1427,7 @@ export class PostgresRepository implements AppRepository {
       fromDate: filters.fromDate,
       throughDate: filters.throughDate,
       dataThrough: filters.to.toISOString(),
+      generatedAt: new Date().toISOString(),
       totals: {
         devices: devices.length,
         scheduledSamples: devices.reduce((total, device) => total + device.scheduledSamples, 0),
@@ -1245,6 +1444,515 @@ export class PostgresRepository implements AppRepository {
       },
       devices,
       daily,
+    };
+  }
+
+  async observationHistory(
+    filters: ObservationHistoryFilters,
+  ): Promise<ObservationHistoryResult> {
+    if (!filters.deviceId && !filters.campusId) return { kind: "not_found" };
+    if (filters.deviceId) {
+      const devices = await this.sql<{ id: string }[]>`
+        SELECT id FROM devices WHERE id = ${filters.deviceId}
+          AND (${filters.campusId ?? null}::uuid IS NULL OR campus_id = ${filters.campusId ?? null}::uuid)
+      `;
+      if (!devices[0]) return { kind: "not_found" };
+    } else {
+      const campuses = await this.sql<{ id: string }[]>`
+        SELECT id FROM campuses WHERE id = ${filters.campusId!}
+      `;
+      if (!campuses[0]) return { kind: "not_found" };
+    }
+    if (filters.checkId) {
+      const checks = await this.sql<{ id: string }[]>`
+        SELECT id FROM checks
+        WHERE id = ${filters.checkId}
+          AND device_id = ${filters.deviceId ?? null}::uuid
+      `;
+      if (!checks[0]) return { kind: "check_mismatch" };
+    }
+
+    const rows = await this.sql<{
+      bucket_start: Date;
+      success_samples: number;
+      failure_samples: number;
+      unknown_samples: number;
+      scheduled_samples: number;
+      manual_samples: number;
+      sample_count: number;
+      average_latency_ms: number | null;
+      p95_latency_ms: number | null;
+    }[]>`
+      WITH observed AS (
+        SELECT
+          to_timestamp(
+            floor(extract(epoch FROM o.observed_at) / ${filters.bucketSeconds})
+              * ${filters.bucketSeconds}
+          ) AS bucket_start,
+          count(*) FILTER (WHERE o.result = 'success')::int AS success_samples,
+          count(*) FILTER (WHERE o.result = 'failure')::int AS failure_samples,
+          count(*) FILTER (WHERE o.result = 'unknown')::int AS unknown_samples,
+          count(*) FILTER (WHERE o.source = 'scheduled')::int AS scheduled_samples,
+          count(*) FILTER (WHERE o.source = 'manual')::int AS manual_samples,
+          count(*)::int AS sample_count,
+          avg(o.latency_ms)::float8 AS average_latency_ms,
+          percentile_cont(0.95) WITHIN GROUP (ORDER BY o.latency_ms)
+            FILTER (WHERE o.latency_ms IS NOT NULL)::float8 AS p95_latency_ms
+        FROM observations o
+        JOIN checks ch ON ch.id = o.check_id
+        JOIN devices d ON d.id = ch.device_id
+        WHERE (${filters.deviceId ?? null}::uuid IS NULL OR d.id = ${filters.deviceId ?? null}::uuid)
+          AND (${filters.campusId ?? null}::uuid IS NULL OR d.campus_id = ${filters.campusId ?? null}::uuid)
+          AND (${filters.checkId ?? null}::uuid IS NULL OR ch.id = ${filters.checkId ?? null}::uuid)
+          AND o.observed_at >= ${filters.from}
+          AND o.observed_at < ${filters.through}
+        GROUP BY 1
+      ),
+      bucket_series AS (
+        SELECT generate_series(
+          to_timestamp(
+            floor(extract(epoch FROM ${filters.from}) / ${filters.bucketSeconds})
+              * ${filters.bucketSeconds}
+          ),
+          to_timestamp(
+            floor((extract(epoch FROM ${filters.through}) - 0.001) / ${filters.bucketSeconds})
+              * ${filters.bucketSeconds}
+          ),
+          make_interval(secs => ${filters.bucketSeconds})
+        ) AS bucket_start
+      )
+      SELECT series.bucket_start,
+        coalesce(observed.success_samples, 0)::int AS success_samples,
+        coalesce(observed.failure_samples, 0)::int AS failure_samples,
+        coalesce(observed.unknown_samples, 0)::int AS unknown_samples,
+        coalesce(observed.scheduled_samples, 0)::int AS scheduled_samples,
+        coalesce(observed.manual_samples, 0)::int AS manual_samples,
+        coalesce(observed.sample_count, 0)::int AS sample_count,
+        CASE WHEN ${Boolean(filters.checkId)} THEN observed.average_latency_ms ELSE NULL END
+          AS average_latency_ms,
+        CASE WHEN ${Boolean(filters.checkId)} THEN observed.p95_latency_ms ELSE NULL END
+          AS p95_latency_ms
+      FROM bucket_series series
+      LEFT JOIN observed USING (bucket_start)
+      ORDER BY series.bucket_start
+    `;
+    const sampleRows = await this.sql<{
+      observed_at: Date;
+      check_id: string;
+      check_kind: CheckSummary["kind"];
+      result: "success" | "failure" | "unknown";
+      source: "scheduled" | "manual";
+      latency_ms: number | null;
+      detail: string | null;
+    }[]>`
+      SELECT o.observed_at, o.check_id, ch.kind AS check_kind, o.result,
+        o.source, o.latency_ms, o.detail
+      FROM observations o
+      JOIN checks ch ON ch.id = o.check_id
+      JOIN devices d ON d.id = ch.device_id
+      WHERE (${filters.deviceId ?? null}::uuid IS NULL OR d.id = ${filters.deviceId ?? null}::uuid)
+        AND (${filters.campusId ?? null}::uuid IS NULL OR d.campus_id = ${filters.campusId ?? null}::uuid)
+        AND (${filters.checkId ?? null}::uuid IS NULL OR ch.id = ${filters.checkId ?? null}::uuid)
+        AND o.observed_at >= ${filters.from}
+        AND o.observed_at < ${filters.through}
+      ORDER BY o.observed_at DESC, o.id DESC
+      LIMIT 1001
+    `;
+    const samplesTruncated = sampleRows.length > 1000;
+    const samples = sampleRows.slice(0, 1000).reverse().map((row) => ({
+      observedAt: row.observed_at.toISOString(),
+      checkId: row.check_id,
+      checkKind: row.check_kind,
+      result: row.result,
+      source: row.source,
+      latencyMs: row.latency_ms,
+      detail: row.detail,
+    }));
+    const incidentRows = await this.sql<ProblemReportIncidentLinkRow[]>`
+      SELECT incident.id, incident.status, incident.opened_at,
+        incident.recovered_at, incident.resolved_at,
+        device.id AS device_id, device.name AS device_name,
+        campus.id AS campus_id, campus.name AS campus_name,
+        ch.kind AS check_kind, incident.last_failure_at
+      FROM incidents incident
+      JOIN checks ch ON ch.id = incident.check_id
+      JOIN devices device ON device.id = ch.device_id
+      JOIN campuses campus ON campus.id = device.campus_id
+      WHERE incident.opened_at < ${filters.through}
+        AND coalesce(incident.recovered_at, incident.resolved_at, now()) > ${filters.from}
+        AND (${filters.deviceId ?? null}::uuid IS NULL OR device.id = ${filters.deviceId ?? null}::uuid)
+        AND (${filters.campusId ?? null}::uuid IS NULL OR campus.id = ${filters.campusId ?? null}::uuid)
+        AND (${filters.checkId ?? null}::uuid IS NULL OR ch.id = ${filters.checkId ?? null}::uuid)
+      ORDER BY incident.opened_at DESC, incident.id
+      LIMIT 201
+    `;
+    const incidentsTruncated = incidentRows.length > 200;
+    return {
+      kind: "history",
+      from: filters.from.toISOString(),
+      through: filters.through.toISOString(),
+      bucketSeconds: filters.bucketSeconds,
+      buckets: rows.map((row) => ({
+        bucketStart: row.bucket_start.toISOString(),
+        successSamples: row.success_samples,
+        failureSamples: row.failure_samples,
+        unknownSamples: row.unknown_samples,
+        scheduledSamples: row.scheduled_samples,
+        manualSamples: row.manual_samples,
+        sampleCount: row.sample_count,
+        averageLatencyMs: row.average_latency_ms,
+        p95LatencyMs: row.p95_latency_ms,
+      })),
+      samples,
+      samplesTruncated,
+      incidents: incidentRows.slice(0, 200).map(mapProblemReportIncidentLink),
+      incidentsTruncated,
+    };
+  }
+
+  async correlationQueue(filters: CorrelationQueueFilters): Promise<CorrelationQueue> {
+    const campusId = filters.campusId ?? null;
+    const deviceId = filters.deviceId ?? null;
+    const reportState = filters.reportState ?? null;
+    const incidentStatus = filters.incidentStatus ?? null;
+    const incidentId = filters.incidentId ?? null;
+    const limit = 200;
+    let reports: CorrelationQueueReport[] = [];
+    let truncated = false;
+
+    if (filters.view !== "incidents") {
+      const reportRows = await this.sql<{
+        id: string;
+        reference: string;
+        subject: string;
+        campus_id: string;
+        campus_name: string;
+        device_id: string | null;
+        device_name: string | null;
+        state: ProblemReportState;
+        started_at: Date | null;
+        ended_at: Date | null;
+        created_at: Date;
+        linked_incidents: ProblemReportIncidentLink[] | null;
+        dismissed_incident_ids: string[] | null;
+        total_count: number;
+      }[]>`
+        SELECT report.id, report.reference, report.subject,
+          report.campus_id, campus.name AS campus_name,
+          report.device_id, device.name AS device_name, report.state,
+          report.started_at, report.ended_at, report.created_at,
+          coalesce(
+            jsonb_agg(DISTINCT jsonb_build_object(
+              'id', incident.id,
+              'status', incident.status,
+              'openedAt', incident.opened_at,
+              'recoveredAt', incident.recovered_at,
+              'resolvedAt', incident.resolved_at,
+              'deviceId', linked_device.id,
+              'deviceName', linked_device.name,
+              'campusId', linked_campus.id,
+              'campusName', linked_campus.name,
+              'checkKind', linked_check.kind,
+              'lastFailureAt', incident.last_failure_at
+            )) FILTER (WHERE incident.id IS NOT NULL),
+            '[]'::jsonb
+          ) AS linked_incidents,
+          coalesce(
+            array_agg(DISTINCT dismissal.incident_id::text)
+              FILTER (WHERE dismissal.incident_id IS NOT NULL),
+            ARRAY[]::text[]
+          ) AS dismissed_incident_ids,
+          count(*) OVER ()::int AS total_count
+        FROM problem_reports report
+        JOIN campuses campus ON campus.id = report.campus_id
+        LEFT JOIN devices device ON device.id = report.device_id
+        LEFT JOIN problem_report_incidents linked ON linked.report_id = report.id
+        LEFT JOIN incidents incident ON incident.id = linked.incident_id
+        LEFT JOIN checks linked_check ON linked_check.id = incident.check_id
+        LEFT JOIN devices linked_device ON linked_device.id = linked_check.device_id
+        LEFT JOIN campuses linked_campus ON linked_campus.id = linked_device.campus_id
+        LEFT JOIN problem_report_incident_dismissals dismissal
+          ON dismissal.report_id = report.id
+        WHERE (
+            (${filters.view} = 'linked' AND ${incidentId}::uuid IS NOT NULL)
+            OR (report.started_at IS NOT NULL
+              AND coalesce(report.ended_at, report.started_at + interval '30 minutes') > ${filters.from}
+              AND report.started_at < ${filters.through})
+            OR (report.started_at IS NULL
+              AND report.created_at >= ${filters.from}
+              AND report.created_at < ${filters.through})
+          )
+          AND (${campusId}::uuid IS NULL OR report.campus_id = ${campusId}::uuid)
+          AND (${deviceId}::uuid IS NULL OR report.device_id = ${deviceId}::uuid)
+          AND (${reportState}::text IS NULL OR report.state = ${reportState})
+          AND (
+            ${incidentStatus}::text IS NULL
+            OR ${filters.view} = 'review'
+            OR EXISTS (
+              SELECT 1
+              FROM problem_report_incidents status_link
+              JOIN incidents status_incident ON status_incident.id = status_link.incident_id
+              WHERE status_link.report_id = report.id
+                AND status_incident.status = ${incidentStatus}
+                AND (${incidentId}::uuid IS NULL OR status_incident.id = ${incidentId}::uuid)
+            )
+          )
+          AND (
+            ${filters.view} <> 'linked'
+            OR ${incidentId}::uuid IS NULL
+            OR EXISTS (
+              SELECT 1 FROM problem_report_incidents selected_link
+              WHERE selected_link.report_id = report.id
+                AND selected_link.incident_id = ${incidentId}::uuid
+            )
+          )
+          AND (
+            ${filters.view} <> 'review'
+            OR ${incidentId}::uuid IS NULL
+            OR (
+              report.started_at IS NOT NULL
+              AND EXISTS (
+                SELECT 1
+                FROM incidents selected_incident
+                JOIN checks selected_check ON selected_check.id = selected_incident.check_id
+                JOIN devices selected_device ON selected_device.id = selected_check.device_id
+                WHERE selected_incident.id = ${incidentId}::uuid
+                  AND selected_incident.opened_at
+                    < coalesce(report.ended_at, report.started_at + interval '30 minutes')
+                  AND coalesce(selected_incident.recovered_at, selected_incident.resolved_at, now())
+                    > report.started_at
+                  AND (
+                    report.device_id = selected_device.id
+                    OR (report.device_id IS NULL AND report.campus_id = selected_device.campus_id)
+                  )
+              )
+            )
+          )
+          AND (
+            ${filters.view} = 'review' AND linked.report_id IS NULL
+            OR ${filters.view} = 'linked' AND linked.report_id IS NOT NULL
+          )
+        GROUP BY report.id, campus.name, device.name
+        ORDER BY coalesce(report.started_at, report.created_at) DESC, report.id
+        LIMIT ${limit + 1}
+      `;
+      truncated = reportRows.length > limit;
+
+      const candidateRows = await this.sql<(ProblemReportIncidentLinkRow & {
+        total_count: number;
+      })[]>`
+        SELECT incident.id, incident.status, incident.opened_at,
+          incident.recovered_at, incident.resolved_at,
+          device.id AS device_id, device.name AS device_name,
+          campus.id AS campus_id, campus.name AS campus_name,
+          ch.kind AS check_kind, incident.last_failure_at,
+          count(*) OVER ()::int AS total_count
+        FROM incidents incident
+        JOIN checks ch ON ch.id = incident.check_id
+        JOIN devices device ON device.id = ch.device_id
+        JOIN campuses campus ON campus.id = device.campus_id
+          WHERE incident.opened_at < ${filters.through}
+            AND coalesce(incident.recovered_at, incident.resolved_at, now()) > ${filters.from}
+            AND (${campusId}::uuid IS NULL OR campus.id = ${campusId}::uuid)
+            AND (${deviceId}::uuid IS NULL OR device.id = ${deviceId}::uuid)
+            AND (${incidentStatus}::text IS NULL OR incident.status = ${incidentStatus})
+            AND (${incidentId}::uuid IS NULL OR incident.id = ${incidentId}::uuid)
+          ORDER BY incident.opened_at DESC, incident.id
+        LIMIT 501
+      `;
+      if (candidateRows.length > 500) truncated = true;
+      const candidates = candidateRows.slice(0, 500).map(mapProblemReportIncidentLink);
+
+      reports = reportRows.slice(0, limit).map((row) => {
+        const linkedIncidents = (row.linked_incidents ?? [])
+          .map(mapJsonProblemReportIncident)
+          .filter((incident) =>
+            (!incidentStatus || incident.status === incidentStatus) &&
+            (!incidentId || filters.view !== "linked" || incident.id === incidentId),
+          );
+        const linkedIds = new Set(linkedIncidents.map(({ id }) => id));
+        const dismissed = new Set(row.dismissed_incident_ids ?? []);
+        const suggestions = suggestRelatedIncidents({
+          id: row.id,
+          campusId: row.campus_id,
+          deviceId: row.device_id,
+          startedAt: row.started_at?.toISOString() ?? null,
+          endedAt: row.ended_at?.toISOString() ?? null,
+        }, candidates, dismissed)
+          .filter(({ incidentId }) => !linkedIds.has(incidentId))
+          .filter(({ incidentId: candidateIncidentId }) =>
+            !incidentId || filters.view !== "review" || candidateIncidentId === incidentId,
+          )
+          .map((suggestion) => ({
+            ...suggestion,
+            incident: candidates.find(({ id }) => id === suggestion.incidentId)!,
+          }));
+        return {
+          id: row.id,
+          reference: row.reference,
+          subject: row.subject,
+          campusId: row.campus_id,
+          campusName: row.campus_name,
+          deviceId: row.device_id,
+          deviceName: row.device_name,
+          state: row.state,
+          startedAt: row.started_at?.toISOString() ?? null,
+          endedAt: row.ended_at?.toISOString() ?? null,
+          createdAt: row.created_at.toISOString(),
+          linkedIncidents,
+          suggestions,
+        };
+      });
+    }
+
+    let incidentsWithoutReports: ProblemReportIncidentLink[] = [];
+    if (filters.view === "incidents") {
+      const incidentRows = await this.sql<(ProblemReportIncidentLinkRow & {
+        total_count: number;
+      })[]>`
+        SELECT incident.id, incident.status, incident.opened_at,
+          incident.recovered_at, incident.resolved_at,
+          device.id AS device_id, device.name AS device_name,
+          campus.id AS campus_id, campus.name AS campus_name,
+          ch.kind AS check_kind, incident.last_failure_at,
+          count(*) OVER ()::int AS total_count
+        FROM incidents incident
+        JOIN checks ch ON ch.id = incident.check_id
+        JOIN devices device ON device.id = ch.device_id
+        JOIN campuses campus ON campus.id = device.campus_id
+        WHERE incident.opened_at < ${filters.through}
+          AND coalesce(incident.recovered_at, incident.resolved_at, now()) > ${filters.from}
+          AND (${campusId}::uuid IS NULL OR campus.id = ${campusId}::uuid)
+          AND (${deviceId}::uuid IS NULL OR device.id = ${deviceId}::uuid)
+          AND (${incidentStatus}::text IS NULL OR incident.status = ${incidentStatus})
+          AND (${incidentId}::uuid IS NULL OR incident.id = ${incidentId}::uuid)
+          AND NOT EXISTS (
+            SELECT 1 FROM problem_report_incidents linked
+            WHERE linked.incident_id = incident.id
+          )
+        ORDER BY incident.opened_at DESC, incident.id
+        LIMIT ${limit + 1}
+      `;
+      truncated = incidentRows.length > limit;
+      incidentsWithoutReports = incidentRows.slice(0, limit).map(mapProblemReportIncidentLink);
+    }
+
+    return {
+      view: filters.view,
+      fromDate: filters.fromDate,
+      throughDate: filters.throughDate,
+      reports,
+      incidentsWithoutReports,
+      truncated,
+    };
+  }
+
+  async problemReportEvidence(reportId: string): Promise<ProblemReportEvidence | null> {
+    const report = await this.getProblemReport(reportId, null);
+    if (!report) return null;
+    const linkedIncidents = await this.problemReportIncidents(reportId);
+    const dismissedRows = await this.sql<{ incident_id: string }[]>`
+      SELECT incident_id FROM problem_report_incident_dismissals
+      WHERE report_id = ${reportId}
+    `;
+    const dismissed = new Set(dismissedRows.map(({ incident_id }) => incident_id));
+    const startValue = report.startedAt ? Date.parse(report.startedAt) : Number.NaN;
+    if (!Number.isFinite(startValue)) {
+      return {
+        report,
+        incidents: linkedIncidents.map((incident) => ({
+          incident,
+          linked: true,
+          dismissed: false,
+          suggestion: null,
+        })),
+        history: [],
+        bucketSeconds: null,
+        truncated: false,
+        window: null,
+      };
+    }
+
+    const problemEndValue = report.endedAt
+      ? Date.parse(report.endedAt)
+      : startValue + 30 * 60_000;
+    const from = new Date(startValue - 2 * 60 * 60_000);
+    const through = new Date(Math.min(
+      problemEndValue + 2 * 60 * 60_000,
+      Date.now(),
+    ));
+    let timelineClipped = false;
+    if (through.getTime() - from.getTime() > 7 * 24 * 60 * 60_000) {
+      through.setTime(from.getTime() + 7 * 24 * 60 * 60_000);
+      timelineClipped = true;
+    }
+    const windowFrom = new Date(startValue);
+    const windowThrough = new Date(problemEndValue);
+    const incidentRows = await this.sql<ProblemReportIncidentLinkRow[]>`
+      SELECT incident.id, incident.status, incident.opened_at,
+        incident.recovered_at, incident.resolved_at,
+        device.id AS device_id, device.name AS device_name,
+        campus.id AS campus_id, campus.name AS campus_name,
+        ch.kind AS check_kind, incident.last_failure_at
+      FROM incidents incident
+      JOIN checks ch ON ch.id = incident.check_id
+      JOIN devices device ON device.id = ch.device_id
+      JOIN campuses campus ON campus.id = device.campus_id
+      WHERE incident.opened_at < ${windowThrough}
+        AND coalesce(incident.recovered_at, incident.resolved_at, now()) > ${windowFrom}
+        AND (${report.deviceId}::uuid IS NULL OR device.id = ${report.deviceId}::uuid)
+        AND (${report.deviceId ? null : report.campusId}::uuid IS NULL
+          OR campus.id = ${report.deviceId ? null : report.campusId}::uuid)
+      ORDER BY incident.opened_at DESC
+      LIMIT 201
+    `;
+    const candidatesTruncated = incidentRows.length > 200;
+    const candidates = incidentRows.slice(0, 200).map(mapProblemReportIncidentLink);
+    const linkedIds = new Set(linkedIncidents.map(({ id }) => id));
+    const suggestions = suggestRelatedIncidents({
+      id: report.id,
+      campusId: report.campusId,
+      deviceId: report.deviceId,
+      startedAt: report.startedAt,
+      endedAt: report.endedAt,
+    }, candidates)
+      .filter(({ incidentId }) => !linkedIds.has(incidentId));
+    const incidents = [
+      ...linkedIncidents.map((incident) => ({
+        incident,
+        linked: true,
+        dismissed: false,
+        suggestion: null,
+      })),
+      ...suggestions.map((suggestion) => ({
+        incident: candidates.find(({ id }) => id === suggestion.incidentId)!,
+        linked: false,
+        dismissed: dismissed.has(suggestion.incidentId),
+        suggestion,
+      })),
+    ];
+    const historyBucketSeconds =
+      through.getTime() - from.getTime() <= 24 * 60 * 60_000 ? 300 : 1_800;
+    const historyResult = await this.observationHistory({
+      ...(report.deviceId ? { deviceId: report.deviceId } : { campusId: report.campusId }),
+      from,
+      through,
+      bucketSeconds: historyBucketSeconds,
+    });
+
+    return {
+      report,
+      incidents,
+      history: historyResult.kind === "history" ? historyResult.buckets : [],
+      bucketSeconds: historyResult.kind === "history" ? historyResult.bucketSeconds : null,
+      truncated: candidatesTruncated,
+      window: {
+        from: from.toISOString(),
+        through: through.toISOString(),
+        note: `${report.endedAt
+          ? "Shaded period is the time reported by the user."
+          : "Shaded period is the 30-minute review window after the reported start; the actual end time was not recorded."}${timelineClipped ? " The timeline is clipped to seven days." : ""}`,
+      },
     };
   }
 
@@ -1362,28 +2070,20 @@ export class PostgresRepository implements AppRepository {
   }
 
   async problemReportIncidents(reportId: string): Promise<ProblemReportIncidentLink[]> {
-    const rows = await this.sql<{
-      id: string;
-      status: IncidentStatus;
-      opened_at: Date;
-      device_id: string;
-      device_name: string;
-    }[]>`
-      SELECT i.id, i.status, i.opened_at, d.id AS device_id, d.name AS device_name
+    const rows = await this.sql<ProblemReportIncidentLinkRow[]>`
+      SELECT i.id, i.status, i.opened_at, i.recovered_at, i.resolved_at,
+        d.id AS device_id, d.name AS device_name, campus.id AS campus_id,
+        campus.name AS campus_name, ch.kind AS check_kind,
+        i.last_failure_at
       FROM problem_report_incidents link
       JOIN incidents i ON i.id = link.incident_id
       JOIN checks ch ON ch.id = i.check_id
       JOIN devices d ON d.id = ch.device_id
+      JOIN campuses campus ON campus.id = d.campus_id
       WHERE link.report_id = ${reportId}
       ORDER BY i.opened_at DESC
     `;
-    return rows.map((row) => ({
-      id: row.id,
-      status: row.status,
-      openedAt: row.opened_at.toISOString(),
-      deviceId: row.device_id,
-      deviceName: row.device_name,
-    }));
+    return rows.map(mapProblemReportIncidentLink);
   }
 
   async problemReportMessages(
@@ -1419,6 +2119,7 @@ export class PostgresRepository implements AppRepository {
     campusId: string;
     deviceId: string | null;
     startedAt: Date | null;
+    endedAt: Date | null;
   }): Promise<CreateProblemReportResult> {
     const outcome = await this.sql.begin(async (transaction) => {
       const campuses = await transaction<{ id: string }[]>`
@@ -1437,7 +2138,7 @@ export class PostgresRepository implements AppRepository {
       const inserted = await transaction<{ id: string }[]>`
         INSERT INTO problem_reports (
           reference, reporter_id, subject, description, category_key,
-          campus_id, device_id, priority_key, started_at,
+          campus_id, device_id, priority_key, started_at, ended_at,
           response_due_at, resolution_due_at
         )
         SELECT
@@ -1445,7 +2146,7 @@ export class PostgresRepository implements AppRepository {
             || lpad(reference_number.value, GREATEST(4, length(reference_number.value)), '0'),
           ${input.reporterId}, ${input.subject}, ${input.description},
           category.key, ${input.campusId}, ${input.deviceId},
-          priority.key, ${input.startedAt},
+          priority.key, ${input.startedAt}, ${input.endedAt},
           now() + priority.response_minutes * interval '1 minute',
           now() + priority.resolution_hours * interval '1 hour'
         FROM problem_report_categories category
@@ -1460,23 +2161,6 @@ export class PostgresRepository implements AppRepository {
       const reportId = inserted[0]?.id;
       if (!reportId) return { kind: "invalid_category" as const };
 
-      if (input.deviceId) {
-        const activeIncidents = await transaction<{ id: string }[]>`
-          SELECT incident.id
-          FROM incidents incident
-          JOIN checks ch ON ch.id = incident.check_id
-          WHERE ch.device_id = ${input.deviceId}
-            AND incident.status IN ('open', 'acknowledged', 'recovered')
-          ORDER BY incident.opened_at DESC
-          LIMIT 2
-        `;
-        if (activeIncidents.length === 1) {
-          await transaction`
-            INSERT INTO problem_report_incidents (report_id, incident_id, linked_by)
-            VALUES (${reportId}, ${activeIncidents[0]!.id}, ${input.reporterId})
-          `;
-        }
-      }
       await transaction`
         INSERT INTO audit_log (actor_id, action, entity_type, entity_id)
         VALUES (${input.reporterId}, 'problem_report.create', 'problem_report', ${reportId})
@@ -1694,19 +2378,20 @@ export class PostgresRepository implements AppRepository {
     incidentId: string,
   ): Promise<ProblemReportMutationResult> {
     const outcome = await this.sql.begin(async (transaction) => {
-      const reports = await transaction<{ device_id: string | null }[]>`
-        SELECT device_id
+      const reports = await transaction<{ device_id: string | null; campus_id: string }[]>`
+        SELECT device_id, campus_id
         FROM problem_reports WHERE id = ${reportId} FOR UPDATE
       `;
       const report = reports[0];
       if (!report) return { kind: "not_found" as const };
-      if (!report.device_id) return { kind: "incident_mismatch" as const };
       const incidents = await transaction<{ id: string }[]>`
         SELECT incident.id
         FROM incidents incident
         JOIN checks ch ON ch.id = incident.check_id
+        JOIN devices device ON device.id = ch.device_id
         WHERE incident.id = ${incidentId}
-          AND ch.device_id = ${report.device_id}
+          AND device.campus_id = ${report.campus_id}
+          AND (${report.device_id}::uuid IS NULL OR ch.device_id = ${report.device_id}::uuid)
       `;
       if (!incidents[0]) return { kind: "incident_mismatch" as const };
       const linked = await transaction<{ incident_id: string }[]>`
@@ -1720,7 +2405,10 @@ export class PostgresRepository implements AppRepository {
       }
       await transaction`
         INSERT INTO problem_report_messages (report_id, author_id, body, internal)
-        VALUES (${reportId}, ${actorId}, ${`Linked monitoring incident ${incidentId}.`}, true)
+        VALUES (
+          ${reportId}, ${actorId},
+          ${`Staff linked monitoring incident ${incidentId} for evidence review.`}, true
+        )
       `;
       await transaction`
         UPDATE problem_reports SET updated_at = now() WHERE id = ${reportId}
@@ -1728,6 +2416,113 @@ export class PostgresRepository implements AppRepository {
       await transaction`
         INSERT INTO audit_log (actor_id, action, entity_type, entity_id)
         VALUES (${actorId}, 'problem_report.link_incident', 'problem_report', ${reportId})
+      `;
+      return { kind: "updated" as const };
+    });
+    if (outcome.kind !== "updated") return outcome;
+    const report = await this.getProblemReport(reportId, null);
+    return report ? { kind: "updated", report } : { kind: "not_found" };
+  }
+
+  async unlinkProblemReportIncident(
+    reportId: string,
+    actorId: string,
+    incidentId: string,
+  ): Promise<ProblemReportMutationResult> {
+    const outcome = await this.sql.begin(async (transaction) => {
+      const reportRows = await transaction<{ id: string }[]>`
+        SELECT id FROM problem_reports WHERE id = ${reportId} FOR UPDATE
+      `;
+      if (!reportRows[0]) return { kind: "not_found" as const };
+      const removed = await transaction<{ incident_id: string }[]>`
+        DELETE FROM problem_report_incidents
+        WHERE report_id = ${reportId} AND incident_id = ${incidentId}
+        RETURNING incident_id
+      `;
+      if (!removed[0]) {
+        return { kind: "conflict" as const, reason: "not_linked" as const };
+      }
+      await transaction`
+        INSERT INTO problem_report_messages (report_id, author_id, body, internal)
+        VALUES (
+          ${reportId}, ${actorId},
+          ${`Staff removed the link to monitoring incident ${incidentId}.`}, true
+        )
+      `;
+      await transaction`
+        UPDATE problem_reports SET updated_at = now() WHERE id = ${reportId}
+      `;
+      await transaction`
+        INSERT INTO audit_log (actor_id, action, entity_type, entity_id)
+        VALUES (${actorId}, 'problem_report.unlink_incident', 'problem_report', ${reportId})
+      `;
+      return { kind: "updated" as const };
+    });
+    if (outcome.kind !== "updated") return outcome;
+    const report = await this.getProblemReport(reportId, null);
+    return report ? { kind: "updated", report } : { kind: "not_found" };
+  }
+
+  async dismissProblemReportIncident(
+    reportId: string,
+    actorId: string,
+    incidentId: string,
+  ): Promise<ProblemReportMutationResult> {
+    const outcome = await this.sql.begin(async (transaction) => {
+      const reports = await transaction<{
+        campus_id: string;
+        device_id: string | null;
+        started_at: Date | null;
+        ended_at: Date | null;
+      }[]>`
+        SELECT campus_id, device_id, started_at, ended_at
+        FROM problem_reports WHERE id = ${reportId} FOR UPDATE
+      `;
+      const report = reports[0];
+      if (!report) return { kind: "not_found" as const };
+      if (!report.started_at) return { kind: "incident_mismatch" as const };
+      const eligible = await transaction<{ id: string }[]>`
+        SELECT incident.id
+        FROM incidents incident
+        JOIN checks ch ON ch.id = incident.check_id
+        JOIN devices device ON device.id = ch.device_id
+        WHERE incident.id = ${incidentId}
+          AND device.campus_id = ${report.campus_id}
+          AND (${report.device_id}::uuid IS NULL OR device.id = ${report.device_id}::uuid)
+          AND incident.opened_at < coalesce(
+            ${report.ended_at},
+            ${report.started_at} + interval '30 minutes'
+          )
+          AND coalesce(incident.recovered_at, incident.resolved_at, now()) > ${report.started_at}
+      `;
+      if (!eligible[0]) return { kind: "incident_mismatch" as const };
+      const linked = await transaction<{ incident_id: string }[]>`
+        SELECT incident_id FROM problem_report_incidents
+        WHERE report_id = ${reportId} AND incident_id = ${incidentId}
+      `;
+      if (linked[0]) {
+        return { kind: "conflict" as const, reason: "already_linked" as const };
+      }
+      const dismissed = await transaction<{ incident_id: string }[]>`
+        INSERT INTO problem_report_incident_dismissals
+          (report_id, incident_id, dismissed_by)
+        VALUES (${reportId}, ${incidentId}, ${actorId})
+        ON CONFLICT (report_id, incident_id) DO NOTHING
+        RETURNING incident_id
+      `;
+      if (!dismissed[0]) {
+        return { kind: "conflict" as const, reason: "already_dismissed" as const };
+      }
+      await transaction`
+        INSERT INTO problem_report_messages (report_id, author_id, body, internal)
+        VALUES (
+          ${reportId}, ${actorId},
+          ${`Staff dismissed monitoring incident ${incidentId} as a suggested match.`}, true
+        )
+      `;
+      await transaction`
+        INSERT INTO audit_log (actor_id, action, entity_type, entity_id)
+        VALUES (${actorId}, 'problem_report.dismiss_incident_suggestion', 'problem_report', ${reportId})
       `;
       return { kind: "updated" as const };
     });

@@ -209,6 +209,25 @@ integration("PostgreSQL-backed inventory and session integration", () => {
     const createdCampus = (await campus.json()) as { id: string };
     expect(createdCampus.id).toBeString();
 
+    const updatedCampusResponse = await app!.handle(
+      new Request(`http://localhost/api/v1/campuses/${createdCampus.id}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          name: "Integration Campus",
+          slug: campusSlug,
+          timezone: "Europe/London",
+        }),
+      }),
+    );
+    expect(updatedCampusResponse.status).toBe(200);
+    expect(await updatedCampusResponse.json()).toMatchObject({
+      id: createdCampus.id,
+      name: "Integration Campus",
+      slug: campusSlug,
+      timezone: "Europe/London",
+    });
+
     const device = await app!.handle(
       new Request("http://localhost/api/v1/devices", {
         method: "POST",
@@ -563,6 +582,7 @@ integration("PostgreSQL-backed inventory and session integration", () => {
       observedAt: Date,
       result: "success" | "failure" | "unknown",
       latencyMs: number | null,
+      detail: string | null = null,
     ) => {
       const runs = await database!<{ id: string }[]>`
         INSERT INTO check_runs (check_id, source, status, queued_at, completed_at)
@@ -571,11 +591,11 @@ integration("PostgreSQL-backed inventory and session integration", () => {
       `;
       await database!`
         INSERT INTO observations (
-          check_id, run_id, observed_at, result, latency_ms, source
+          check_id, run_id, observed_at, result, latency_ms, source, detail
         )
         VALUES (
           ${createdCheck.id}, ${runs[0]!.id}, ${observedAt},
-          ${result}, ${latencyMs}, ${source}
+          ${result}, ${latencyMs}, ${source}, ${detail}
         )
       `;
     };
@@ -594,7 +614,7 @@ integration("PostgreSQL-backed inventory and session integration", () => {
     );
     await insertObservation("scheduled", successAt, "success", 20);
     await insertObservation("scheduled", unknownAt, "unknown", null);
-    await insertObservation("scheduled", failureAt, "failure", 80);
+    await insertObservation("scheduled", failureAt, "failure", 80, "HTTP status 503");
     await insertObservation("manual", manualAt, "success", 5);
 
     const outageOpenedAt = new Date(firstDay.getTime() + 40 * 60 * 60 * 1_000);
@@ -607,11 +627,79 @@ integration("PostgreSQL-backed inventory and session integration", () => {
       WHERE id = ${incidentId}
     `;
 
+    const historyFrom = new Date(firstDay.getTime() - 60 * 60_000);
+    const historyThrough = new Date(outageRecoveredAt.getTime() + 60 * 60_000);
+    const historyResponse = await app!.handle(
+      new Request(
+        `http://localhost/api/v1/monitoring/history?deviceId=${createdDevice.id}&checkId=${createdCheck.id}&from=${encodeURIComponent(historyFrom.toISOString())}&through=${encodeURIComponent(historyThrough.toISOString())}`,
+        { headers },
+      ),
+    );
+    expect(historyResponse.status).toBe(200);
+    const history = await historyResponse.json() as {
+      kind: string;
+      bucketSeconds: number;
+      buckets: {
+        sampleCount: number;
+        successSamples: number;
+        failureSamples: number;
+        unknownSamples: number;
+        scheduledSamples: number;
+        manualSamples: number;
+        averageLatencyMs: number | null;
+        p95LatencyMs: number | null;
+      }[];
+      samples: {
+        checkKind: string;
+        result: string;
+        detail: string | null;
+      }[];
+      samplesTruncated: boolean;
+      incidents: { id: string; status: string; recoveredAt: string | null }[];
+      incidentsTruncated: boolean;
+    };
+    expect(history.kind).toBe("history");
+    expect(history.bucketSeconds).toBe(1_800);
+    expect(history.buckets.reduce((sum, bucket) => sum + bucket.sampleCount, 0)).toBe(5);
+    expect(history.buckets.reduce((sum, bucket) => sum + bucket.successSamples, 0)).toBe(2);
+    expect(history.buckets.reduce((sum, bucket) => sum + bucket.failureSamples, 0)).toBe(1);
+    expect(history.buckets.reduce((sum, bucket) => sum + bucket.unknownSamples, 0)).toBe(2);
+    expect(history.buckets.reduce((sum, bucket) => sum + bucket.scheduledSamples, 0)).toBe(5);
+    expect(history.buckets.reduce((sum, bucket) => sum + bucket.manualSamples, 0)).toBe(1);
+    expect(history.buckets.some((bucket) => bucket.sampleCount === 0)).toBe(true);
+    expect(history.buckets.some((bucket) => bucket.p95LatencyMs !== null)).toBe(true);
+    expect(history.samplesTruncated).toBe(false);
+    expect(history.samples).toContainEqual({
+      checkKind: "http",
+      result: "failure",
+      detail: "HTTP status 503",
+    });
+    expect(history.incidentsTruncated).toBe(false);
+    expect(history.incidents).toMatchObject([{
+      id: incidentId,
+      status: "recovered",
+      recoveredAt: outageRecoveredAt.toISOString(),
+    }]);
+
+    const allCheckHistoryResponse = await app!.handle(
+      new Request(
+        `http://localhost/api/v1/monitoring/history?deviceId=${createdDevice.id}&from=${encodeURIComponent(historyFrom.toISOString())}&through=${encodeURIComponent(historyThrough.toISOString())}`,
+        { headers },
+      ),
+    );
+    const allCheckHistory = await allCheckHistoryResponse.json() as {
+      buckets: { averageLatencyMs: number | null; p95LatencyMs: number | null }[];
+    };
+    expect(allCheckHistoryResponse.status).toBe(200);
+    expect(allCheckHistory.buckets.every((bucket) =>
+      bucket.averageLatencyMs === null && bucket.p95LatencyMs === null,
+    )).toBe(true);
+
     const fromDate = firstDay.toISOString().slice(0, 10);
     const throughDate = todayUtc.toISOString().slice(0, 10);
     const analyticsResponse = await app!.handle(
       new Request(
-        `http://localhost/api/v1/analytics/availability?from=${fromDate}&through=${throughDate}&campusId=${createdCampus.id}`,
+        `http://localhost/api/v1/analytics/availability?from=${fromDate}&through=${throughDate}&campusId=${createdCampus.id}&deviceId=${createdDevice.id}&checkId=${createdCheck.id}`,
         { headers },
       ),
     );
@@ -678,12 +766,188 @@ integration("PostgreSQL-backed inventory and session integration", () => {
 
     const csvResponse = await app!.handle(
       new Request(
-        `http://localhost/api/v1/exports/availability.csv?from=${fromDate}&through=${throughDate}&campusId=${createdCampus.id}`,
+        `http://localhost/api/v1/exports/availability.csv?from=${fromDate}&through=${throughDate}&campusId=${createdCampus.id}&deviceId=${createdDevice.id}&checkId=${createdCheck.id}`,
         { headers },
       ),
     );
     expect(csvResponse.status).toBe(200);
     expect(await csvResponse.text()).toContain('"scheduled_samples"');
+
+    const correlationReportStart = outageOpenedAt;
+    const correlationReportEnd = outageRecoveredAt;
+    const correlationReportResponse = await app!.handle(
+      new Request("http://localhost/api/v1/problem-reports", {
+        method: "POST",
+        headers: reporterHeaders,
+        body: JSON.stringify({
+          subject: "Library Wi-Fi outage during class",
+          description: "The connection was unavailable during the recorded outage.",
+          categoryKey: "connectivity",
+          campusId: createdCampus.id,
+          deviceId: createdDevice.id,
+          startedAt: correlationReportStart.toISOString(),
+          endedAt: correlationReportEnd.toISOString(),
+        }),
+      }),
+    );
+    expect(correlationReportResponse.status).toBe(201);
+    const correlationReport = (await correlationReportResponse.json()) as {
+      report: { id: string; startedAt: string; endedAt: string };
+    };
+    expect(correlationReport.report).toMatchObject({
+      startedAt: correlationReportStart.toISOString(),
+      endedAt: correlationReportEnd.toISOString(),
+    });
+
+    const evidenceResponse = await app!.handle(
+      new Request(
+        `http://localhost/api/v1/problem-reports/${correlationReport.report.id}/evidence`,
+        { headers },
+      ),
+    );
+    expect(evidenceResponse.status).toBe(200);
+    expect(await evidenceResponse.json()).toMatchObject({
+      incidents: [{
+        incident: { id: incidentId },
+        linked: false,
+        suggestion: {
+          scope: "device",
+          overlapMinutes: 60,
+          reason: "Same device; incident overlapped the reported period by 60 min.",
+        },
+      }],
+      window: { note: "Shaded period is the time reported by the user." },
+    });
+
+    const correlationFrom = correlationReportStart.toISOString().slice(0, 10);
+    const correlationThrough = correlationReportEnd.toISOString().slice(0, 10);
+    const reviewQueue = await app!.handle(
+      new Request(
+        `http://localhost/api/v1/evidence/correlation?from=${correlationFrom}&through=${correlationThrough}&view=review&campusId=${createdCampus.id}&deviceId=${createdDevice.id}`,
+        { headers },
+      ),
+    );
+    expect(reviewQueue.status).toBe(200);
+    expect(await reviewQueue.json()).toMatchObject({
+      reports: [{
+        id: correlationReport.report.id,
+        suggestions: [{
+          incident: { id: incidentId },
+          overlapMinutes: 60,
+        }],
+      }],
+    });
+
+    const correlationLink = await app!.handle(
+      new Request(`http://localhost/api/v1/problem-reports/${correlationReport.report.id}/incidents`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ incidentId }),
+      }),
+    );
+    expect(correlationLink.status).toBe(200);
+    const linkedQueue = await app!.handle(
+      new Request(
+        `http://localhost/api/v1/evidence/correlation?from=${correlationFrom}&through=${correlationThrough}&view=linked&campusId=${createdCampus.id}&deviceId=${createdDevice.id}`,
+        { headers },
+      ),
+    );
+    expect(await linkedQueue.json()).toMatchObject({
+      reports: [{
+        id: correlationReport.report.id,
+        linkedIncidents: [{ id: incidentId }],
+        suggestions: [],
+      }],
+    });
+
+    const oldOccurrenceStart = new Date(outageOpenedAt.getTime() - 30 * 24 * 60 * 60_000);
+    const oldOccurrenceReportResponse = await app!.handle(
+      new Request("http://localhost/api/v1/problem-reports", {
+        method: "POST",
+        headers: reporterHeaders,
+        body: JSON.stringify({
+          subject: "Earlier user report linked for context",
+          description: "This report was submitted earlier and manually associated for review.",
+          categoryKey: "connectivity",
+          campusId: createdCampus.id,
+          deviceId: createdDevice.id,
+          startedAt: oldOccurrenceStart.toISOString(),
+          endedAt: new Date(oldOccurrenceStart.getTime() + 20 * 60_000).toISOString(),
+        }),
+      }),
+    );
+    expect(oldOccurrenceReportResponse.status).toBe(201);
+    const oldOccurrenceReport = await oldOccurrenceReportResponse.json() as {
+      report: { id: string };
+    };
+    const oldOccurrenceLink = await app!.handle(
+      new Request(
+        `http://localhost/api/v1/problem-reports/${oldOccurrenceReport.report.id}/incidents`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ incidentId }),
+        },
+      ),
+    );
+    expect(oldOccurrenceLink.status).toBe(200);
+    const relatedReportsFromIncident = await app!.handle(
+      new Request(
+        `http://localhost/api/v1/evidence/correlation?from=${correlationFrom}&through=${correlationThrough}&view=linked&campusId=${createdCampus.id}&deviceId=${createdDevice.id}&incidentId=${incidentId}`,
+        { headers },
+      ),
+    );
+    expect(await relatedReportsFromIncident.json()).toMatchObject({
+      reports: expect.arrayContaining([
+        expect.objectContaining({ id: oldOccurrenceReport.report.id }),
+      ]),
+    });
+
+    const correlationUnlink = await app!.handle(
+      new Request(
+        `http://localhost/api/v1/problem-reports/${correlationReport.report.id}/incidents/${incidentId}`,
+        { method: "DELETE", headers },
+      ),
+    );
+    expect(correlationUnlink.status).toBe(200);
+    const dismiss = await app!.handle(
+      new Request(
+        `http://localhost/api/v1/problem-reports/${correlationReport.report.id}/incidents/${incidentId}/dismiss`,
+        { method: "POST", headers },
+      ),
+    );
+    expect(dismiss.status).toBe(200);
+    const afterDismissal = await app!.handle(
+      new Request(
+        `http://localhost/api/v1/evidence/correlation?from=${correlationFrom}&through=${correlationThrough}&view=review&campusId=${createdCampus.id}&deviceId=${createdDevice.id}`,
+        { headers },
+      ),
+    );
+    expect(await afterDismissal.json()).toMatchObject({
+      reports: [{
+        id: correlationReport.report.id,
+        linkedIncidents: [],
+        suggestions: [],
+      }],
+    });
+    const dismissalAudit = await database!`
+      SELECT dismissed_by, dismissed_at
+      FROM problem_report_incident_dismissals
+      WHERE report_id = ${correlationReport.report.id}
+        AND incident_id = ${incidentId}
+    `;
+    expect(dismissalAudit).toHaveLength(1);
+    expect(dismissalAudit[0]?.dismissed_by).toBeString();
+    const correlationAudit = await database!`
+      SELECT action FROM audit_log
+      WHERE entity_type = 'problem_report'
+        AND entity_id = ${correlationReport.report.id}
+      ORDER BY created_at
+    `;
+    expect(correlationAudit.map((entry) => entry.action)).toContain("problem_report.link_incident");
+    expect(correlationAudit.map((entry) => entry.action)).toContain("problem_report.unlink_incident");
+    expect(correlationAudit.map((entry) => entry.action)).toContain("problem_report.dismiss_incident_suggestion");
+
     expect(await repository!.ready()).toBe(true);
 
     const retentionCutoff = successAt;
