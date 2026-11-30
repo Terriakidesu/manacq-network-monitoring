@@ -17,6 +17,8 @@ declare module "net-snmp" {
     listener: {
       sockets: Record<string, {
         once(event: "listening", listener: () => void): void;
+        once(event: "error", listener: (error: Error) => void): void;
+        address(): { port: number } | string;
       }>;
     };
     getMib(): {
