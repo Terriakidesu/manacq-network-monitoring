@@ -449,7 +449,7 @@ export function createApiApp(options: ApiOptions = {}) {
 
   const app = new Elysia()
     .get("/", () => ({
-      name: "Manacq Network Monitoring API",
+      name: "Network Monitoring API",
       version: "0.1.0",
     }))
     .get("/healthz", () => ({ status: "ok" }))

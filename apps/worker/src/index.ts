@@ -7,7 +7,7 @@ import {
   type ProbeTarget,
 } from "../../../packages/probes/src";
 
-interface ClaimedRun {
+export interface ClaimedRun {
   id: string;
   check_id: string;
   kind: ProbeTarget["kind"];
@@ -35,12 +35,14 @@ const probePolicy: ProbePolicy = {
   timeoutMs: 5_000,
 };
 
-const sql = createDatabase();
-if (!sql) {
-  console.error("DATABASE_URL is required to start the monitoring worker.");
-  process.exitCode = 1;
-} else {
-  await runWorker(sql);
+if (import.meta.main) {
+  const sql = createDatabase();
+  if (!sql) {
+    console.error("DATABASE_URL is required to start the monitoring worker.");
+    process.exitCode = 1;
+  } else {
+    await runWorker(sql);
+  }
 }
 
 async function recoverExpiredLeases(database: Sql): Promise<void> {
@@ -110,7 +112,7 @@ async function claimRuns(database: Sql, limit: number): Promise<ClaimedRun[]> {
   });
 }
 
-async function updateIncident(
+export async function updateIncident(
   database: Sql,
   run: ClaimedRun,
   result: "success" | "failure" | "unknown",
@@ -133,6 +135,15 @@ async function updateIncident(
     if (!latest[0]?.all_match) return;
 
     if (result === "failure") {
+      const activeIncidents = await transaction<{ id: string }[]>`
+        UPDATE incidents
+        SET last_failure_at = ${observedAt}
+        WHERE check_id = ${run.check_id}
+          AND status IN ('open', 'acknowledged')
+        RETURNING id
+      `;
+      if (activeIncidents.length > 0) return;
+
       const incidents = await transaction<{ id: string }[]>`
         INSERT INTO incidents (check_id, status, last_failure_at)
         VALUES (${run.check_id}, 'open', ${observedAt})
@@ -140,7 +151,10 @@ async function updateIncident(
         DO UPDATE SET
           status = 'open',
           recovered_at = NULL,
+          acknowledged_at = NULL,
+          acknowledged_by = NULL,
           last_failure_at = EXCLUDED.last_failure_at
+        WHERE incidents.status = 'recovered'
         RETURNING id
       `;
       const incident = incidents[0];
@@ -170,6 +184,10 @@ async function updateIncident(
           END
       WHERE check_id = ${run.check_id}
         AND status IN ('open', 'acknowledged', 'recovered')
+        AND (
+          status <> 'recovered'
+          OR recovered_at <= now() - make_interval(secs => ${run.auto_resolve_seconds})
+        )
       RETURNING id, status
     `;
     const incident = recovered[0];

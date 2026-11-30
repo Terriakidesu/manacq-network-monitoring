@@ -15,6 +15,10 @@ export interface ProbeTarget {
   oid?: string;
 }
 
+export function normalizeProbeTarget<T extends { host: string }>(target: T): T {
+  return { ...target, host: target.host.trim() };
+}
+
 export function parseProbeTarget(
   value: unknown,
   kind: ProbeKind,
@@ -41,7 +45,13 @@ export function parseProbeTarget(
     throw new Error("Stored SNMP OID must be a string");
   }
 
-  return { ...target, kind } as ProbeTarget & Record<string, unknown>;
+  const normalized = normalizeProbeTarget(
+    { ...target, kind } as ProbeTarget & Record<string, unknown>,
+  );
+  if (!normalized.host) {
+    throw new Error("Stored probe target must include a hostname");
+  }
+  return normalized;
 }
 
 export interface ProbePolicy {
@@ -67,10 +77,11 @@ export function assertApprovedProbeTarget(
   target: ProbeTarget,
   policy: ProbePolicy,
 ): void {
-  let host = target.host.trim().toLowerCase().replace(/\.$/, "");
-  let requestedPort = target.port ?? (target.kind === "snmp" ? 161 : undefined);
+  const normalizedTarget = normalizeProbeTarget(target);
+  let host = normalizedTarget.host.toLowerCase().replace(/\.$/, "");
+  let requestedPort = normalizedTarget.port ?? (normalizedTarget.kind === "snmp" ? 161 : undefined);
 
-  if (target.kind === "http") {
+  if (normalizedTarget.kind === "http") {
     const url = new URL(
       host.startsWith("http://") || host.startsWith("https://")
         ? host
@@ -117,13 +128,14 @@ export async function runTcpProbe(
   target: ProbeTarget,
   policy: ProbePolicy,
 ): Promise<ProbeObservation> {
-  assertApprovedProbeTarget(target, policy);
-  if (!target.port) throw new Error("TCP checks require a port");
-  const port = target.port;
+  const normalizedTarget = normalizeProbeTarget(target);
+  assertApprovedProbeTarget(normalizedTarget, policy);
+  if (!normalizedTarget.port) throw new Error("TCP checks require a port");
+  const port = normalizedTarget.port;
   const started = performance.now();
 
   return await new Promise((resolve) => {
-    const socket = createConnection({ host: target.host, port });
+    const socket = createConnection({ host: normalizedTarget.host, port });
     let settled = false;
     const finish = (observation: ProbeObservation) => {
       if (settled) return;
@@ -161,16 +173,18 @@ export async function runHttpProbe(
   target: ProbeTarget,
   policy: ProbePolicy,
 ): Promise<ProbeObservation> {
-  assertApprovedProbeTarget(target, policy);
-  const port = target.port ?? (target.host.startsWith("https://") ? 443 : 80);
+  const normalizedTarget = normalizeProbeTarget(target);
+  assertApprovedProbeTarget(normalizedTarget, policy);
+  const port = normalizedTarget.port ?? (normalizedTarget.host.startsWith("https://") ? 443 : 80);
   const maxRedirects = Math.min(Math.max(policy.maxRedirects ?? 3, 0), 5);
   let current = new URL(
-    target.host.startsWith("http://") || target.host.startsWith("https://")
-      ? target.host
-      : `http://${target.host}:${port}`,
+    normalizedTarget.host.startsWith("http://") || normalizedTarget.host.startsWith("https://")
+      ? normalizedTarget.host
+      : `http://${normalizedTarget.host}:${port}`,
   );
-  if (target.path) current.pathname = target.path;
+  if (normalizedTarget.path) current.pathname = normalizedTarget.path;
   const started = performance.now();
+  const signal = AbortSignal.timeout(policy.timeoutMs);
 
   for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount++) {
     const currentPort =
@@ -193,7 +207,7 @@ export async function runHttpProbe(
     try {
       const response = await fetch(current, {
         redirect: "manual",
-        signal: AbortSignal.timeout(policy.timeoutMs),
+        signal,
         headers: { "user-agent": "manacq-network-monitor/0.1" },
       });
       const location = response.headers.get("location");
@@ -209,7 +223,7 @@ export async function runHttpProbe(
       }
 
       await response.body?.cancel();
-      const expected = target.expectedStatus ?? 200;
+      const expected = normalizedTarget.expectedStatus ?? 200;
       const matches = response.status === expected;
       return {
         observedAt: new Date().toISOString(),
@@ -234,12 +248,13 @@ export async function runDnsProbe(
   target: ProbeTarget,
   policy: ProbePolicy,
 ): Promise<ProbeObservation> {
-  assertApprovedProbeTarget(target, policy);
+  const normalizedTarget = normalizeProbeTarget(target);
+  assertApprovedProbeTarget(normalizedTarget, policy);
   const started = performance.now();
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     const records = await Promise.race([
-      Bun.dns.lookup(target.host, { family: 0 }),
+      Bun.dns.lookup(normalizedTarget.host, { family: 0 }),
       new Promise<never>((_, reject) =>
         (timeout = setTimeout(
           () => reject(new Error("DNS lookup timed out")),
@@ -267,19 +282,20 @@ export async function runSnmpProbe(
   policy: ProbePolicy,
   community: string,
 ): Promise<ProbeObservation> {
-  assertApprovedProbeTarget(target, policy);
-  if (!target.port) target.port = 161;
-  if (!policy.allowedPorts.includes(target.port)) {
+  const normalizedTarget = normalizeProbeTarget(target);
+  assertApprovedProbeTarget(normalizedTarget, policy);
+  const port = normalizedTarget.port ?? 161;
+  if (!policy.allowedPorts.includes(port)) {
     throw new Error("SNMP port is not in the approved probe port list");
   }
-  if (!target.oid || !/^(\d+\.)+\d+$/.test(target.oid)) {
+  if (!normalizedTarget.oid || !/^(\d+\.)+\d+$/.test(normalizedTarget.oid)) {
     throw new Error("SNMP checks require a valid numeric OID");
   }
   if (!community) throw new Error("SNMP community is not configured");
 
   const started = performance.now();
-  const session = snmp.createSession(target.host, community, {
-    port: target.port,
+  const session = snmp.createSession(normalizedTarget.host, community, {
+    port,
     version: snmp.Version2c,
     timeout: policy.timeoutMs,
     retries: 0,
@@ -293,7 +309,7 @@ export async function runSnmpProbe(
       resolve(failed(started, "SNMP request timed out"));
     }, policy.timeoutMs + 100);
 
-    session.get([target.oid!], (error: Error | null, varbinds: SnmpVarbind[]) => {
+    session.get([normalizedTarget.oid!], (error: Error | null, varbinds: SnmpVarbind[]) => {
       clearTimeout(timeout);
       if (error) {
         close();

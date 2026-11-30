@@ -6,6 +6,7 @@ import {
   pruneObservationsBefore,
   runMigrations,
 } from "../../../packages/database/src";
+import { updateIncident, type ClaimedRun } from "../../worker/src/index";
 import { PostgresRepository } from "./repository";
 import { createApiApp } from "./app";
 
@@ -286,16 +287,57 @@ integration("PostgreSQL-backed inventory and session integration", () => {
     );
     expect(duplicate.status).toBe(409);
 
-    const insertedIncidents = await database!<{ id: string }[]>`
-      INSERT INTO incidents (check_id, status, last_failure_at)
-      VALUES (${createdCheck.id}, 'open', now())
-      RETURNING id
+    const workerRun: ClaimedRun = {
+      id: run.id,
+      check_id: createdCheck.id,
+      kind: "tcp",
+      target: { host: "127.0.0.1", port: 18_080 },
+      timeout_ms: 1_000,
+      failure_threshold: 3,
+      recovery_threshold: 1,
+      auto_resolve_seconds: 300,
+      source: "scheduled",
+    };
+    const workerObservationRunIds: string[] = [];
+    const observationBase = Date.now() - 60_000;
+    const recordWorkerObservation = async (
+      result: "success" | "failure",
+      sequence: number,
+    ) => {
+      const observedAt = new Date(observationBase + sequence * 1_000);
+      const observationRunId = randomUUID();
+      workerObservationRunIds.push(observationRunId);
+      await database!`
+        INSERT INTO check_runs (
+          id, check_id, source, status, queued_at, started_at, completed_at
+        )
+        VALUES (
+          ${observationRunId}, ${createdCheck.id}, 'scheduled', 'completed',
+          ${observedAt}, ${observedAt}, ${observedAt}
+        )
+      `;
+      await database!`
+        INSERT INTO observations (check_id, run_id, observed_at, result, source)
+        VALUES (${createdCheck.id}, ${observationRunId}, ${observedAt}, ${result}, 'scheduled')
+      `;
+      await updateIncident(database!, workerRun, result, observedAt.toISOString());
+    };
+
+    await recordWorkerObservation("failure", 1);
+    await recordWorkerObservation("failure", 2);
+    await recordWorkerObservation("failure", 3);
+    const createdIncidents = await database!<{ id: string }[]>`
+      SELECT id FROM incidents WHERE check_id = ${createdCheck.id}
     `;
-    const incidentId = insertedIncidents[0]!.id;
-    await database!`
-      INSERT INTO incident_events (incident_id, event_type, detail)
-      VALUES (${incidentId}, 'failure_confirmed', 'Consecutive check failure threshold reached')
+    expect(createdIncidents).toHaveLength(1);
+    const incidentId = createdIncidents[0]!.id;
+    await recordWorkerObservation("failure", 4);
+    const initialFailureEvents = await database!<{ count: number }[]>`
+      SELECT count(*)::integer AS count
+      FROM incident_events
+      WHERE incident_id = ${incidentId} AND event_type = 'failure_confirmed'
     `;
+    expect(initialFailureEvents[0]?.count).toBe(1);
 
     const incidentList = await app!.handle(
       new Request(
@@ -334,6 +376,25 @@ integration("PostgreSQL-backed inventory and session integration", () => {
     );
     expect(repeatedAcknowledge.status).toBe(409);
 
+    await recordWorkerObservation("failure", 5);
+    const acknowledgedIncident = await database!<{ status: string }[]>`
+      SELECT status FROM incidents WHERE id = ${incidentId}
+    `;
+    expect(acknowledgedIncident[0]?.status).toBe("acknowledged");
+    await recordWorkerObservation("success", 6);
+    await recordWorkerObservation("success", 7);
+    const recoveryEvents = await database!<{ event_type: string }[]>`
+      SELECT event_type
+      FROM incident_events
+      WHERE incident_id = ${incidentId}
+      ORDER BY created_at, id
+    `;
+    expect(recoveryEvents.map((event) => event.event_type)).toEqual([
+      "failure_confirmed",
+      "acknowledged",
+      "recovered",
+    ]);
+
     const resolved = await app!.handle(
       new Request(`http://localhost/api/v1/incidents/${incidentId}/resolve`, {
         method: "POST",
@@ -355,9 +416,16 @@ integration("PostgreSQL-backed inventory and session integration", () => {
     expect(recordedEvents.map((event) => event.event_type)).toEqual([
       "failure_confirmed",
       "acknowledged",
+      "recovered",
       "resolved",
     ]);
-    expect(recordedEvents.slice(1).every((event) => event.actor_id !== null)).toBe(true);
+    expect(recordedEvents[0]?.actor_id).toBeNull();
+    expect(recordedEvents[1]?.actor_id).toBeString();
+    expect(recordedEvents[2]?.actor_id).toBeNull();
+    expect(recordedEvents[3]?.actor_id).toBeString();
+    for (const observationRunId of workerObservationRunIds) {
+      await database!`DELETE FROM check_runs WHERE id = ${observationRunId}`;
+    }
     const auditEntries = await database!`
       SELECT count(*)::integer AS count FROM audit_log
       WHERE entity_type = 'incident' AND entity_id = ${incidentId}

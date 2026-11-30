@@ -43,6 +43,11 @@ const reporter: SafeUser = {
   username: "student",
   role: "reporter",
 };
+const agent: SafeUser = {
+  id: "cc35be98-6ac1-4f94-9967-0b1b80c896dd",
+  username: "agent",
+  role: "agent",
+};
 let passwordHash = "";
 
 class FakeRepository implements AppRepository {
@@ -697,6 +702,7 @@ function startApp() {
   repository = new FakeRepository();
   repository.users.set("admin", { ...administrator, passwordHash });
   repository.users.set("student", { ...reporter, passwordHash });
+  repository.users.set("agent", { ...agent, passwordHash });
   app = createApiApp({
     repository,
     nodeEnv: "test",
@@ -757,6 +763,17 @@ async function signIn(username = "admin", password = "correct horse battery stap
 }
 
 describe("versioned API security and health", () => {
+  test("service metadata uses the system name rather than the subject name", async () => {
+    startApp();
+    const response = await request("/");
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      name: "Network Monitoring API",
+      version: "0.1.0",
+    });
+  });
+
   test("liveness does not depend on PostgreSQL; readiness does", async () => {
     startApp();
     expect((await request("/healthz")).status).toBe(200);
@@ -770,6 +787,50 @@ describe("versioned API security and health", () => {
     expect(await response.json()).toMatchObject({
       error: { code: "UNAUTHENTICATED" },
     });
+  });
+
+  test("agents can view inventory but management actions are administrator-only", async () => {
+    startApp();
+    const signedIn = await signIn("agent");
+    const headers = {
+      cookie: `monitor_session=${signedIn.sessionCookie}; monitor_csrf=${signedIn.csrfCookie}`,
+      "x-csrf-token": signedIn.csrfCookie,
+    };
+    expect((await request("/api/v1/devices", { headers })).status).toBe(200);
+
+    const campus = await request("/api/v1/campuses", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: "North", slug: "north", timezone: "UTC" }),
+    });
+    expect(campus.status).toBe(403);
+
+    const device = await request("/api/v1/devices", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        campusId: "45c8a4d0-19dd-468a-b8da-e86517523240",
+        name: "Switch",
+        hostname: "switch.local",
+      }),
+    });
+    expect(device.status).toBe(403);
+
+    const check = await request("/api/v1/devices/45c8a4d0-19dd-468a-b8da-e86517523240/checks", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        kind: "tcp",
+        target: { host: "127.0.0.1", port: 443 },
+      }),
+    });
+    expect(check.status).toBe(403);
+
+    const run = await request("/api/v1/checks/45c8a4d0-19dd-468a-b8da-e86517523240/runs", {
+      method: "POST",
+      headers,
+    });
+    expect(run.status).toBe(403);
   });
 
   test("Argon2id login rotates into an HttpOnly session and logout revokes it", async () => {

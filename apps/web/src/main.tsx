@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   BrowserRouter,
@@ -512,6 +512,75 @@ function HealthPill({ state }: { state: Health | "online" | "offline" }) {
   );
 }
 
+function useModalAccessibility(onClose: () => void) {
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    const previouslyFocused = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+    const focusableSelector = [
+      "a[href]",
+      "button:not(:disabled)",
+      "input:not(:disabled):not([type='hidden'])",
+      "select:not(:disabled)",
+      "textarea:not(:disabled)",
+      "[tabindex]:not([tabindex='-1'])",
+    ].join(",");
+    const getFocusableElements = () =>
+      Array.from(dialog.querySelectorAll<HTMLElement>(focusableSelector))
+        .filter((element) => element.getClientRects().length > 0);
+
+    const initialTarget =
+      dialog.querySelector<HTMLElement>(
+        "input:not(:disabled):not([type='hidden']),select:not(:disabled),textarea:not(:disabled)",
+      ) ??
+      getFocusableElements()[0] ??
+      dialog;
+    initialTarget.focus();
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== "Tab") return;
+
+      const focusableElements = getFocusableElements();
+      if (!focusableElements.length) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+
+      const first = focusableElements[0]!;
+      const last = focusableElements[focusableElements.length - 1]!;
+      const activeElement = document.activeElement;
+      if (event.shiftKey && (activeElement === first || !dialog.contains(activeElement))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (activeElement === last || !dialog.contains(activeElement))) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      previouslyFocused?.focus();
+    };
+  }, []);
+
+  return dialogRef;
+}
+
 function App() {
   const queryClient = useQueryClient();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -552,6 +621,8 @@ function App() {
 
   const user = session.data.user;
   const staff = user.role !== "reporter";
+  const canManageMonitoring =
+    user.role === "network_admin" || user.role === "system_admin";
   const navigation = staff
     ? [
         { label: "Overview", to: "/overview", icon: LayoutDashboard },
@@ -572,7 +643,7 @@ function App() {
         <div className="brand">
           <div className="brand-mark"><Activity size={19} strokeWidth={2.6} /></div>
           <div>
-            <span className="brand-name">manacq</span>
+            <span className="brand-name">Monitoring</span>
             <span className="brand-caption">Network operations</span>
           </div>
           <button
@@ -691,8 +762,8 @@ function App() {
           <Routes>
             <Route path="/" element={<Navigate to="/overview" replace />} />
             <Route path="/overview" element={<OverviewPage staff={staff} />} />
-            <Route path="/devices" element={staff ? <DevicesPage /> : <Navigate to="/overview" replace />} />
-            <Route path="/devices/:deviceId" element={staff ? <DevicePage /> : <Navigate to="/overview" replace />} />
+            <Route path="/devices" element={staff ? <DevicesPage canManage={canManageMonitoring} /> : <Navigate to="/overview" replace />} />
+            <Route path="/devices/:deviceId" element={staff ? <DevicePage canManage={canManageMonitoring} /> : <Navigate to="/overview" replace />} />
             <Route path="/incidents" element={staff ? <IncidentsPage /> : <Navigate to="/overview" replace />} />
             <Route path="/incidents/:incidentId" element={staff ? <IncidentDetailPage /> : <Navigate to="/overview" replace />} />
             <Route path="/problem-reports" element={<ProblemReportsPage staff={staff} userId={user.id} />} />
@@ -738,7 +809,7 @@ function LoginPage({ apiUnavailable }: { apiUnavailable: boolean }) {
     <div className="login-page">
       <div className="login-brand">
         <div className="brand-mark"><Activity size={19} strokeWidth={2.6} /></div>
-        <span className="brand-name">manacq</span>
+        <span className="brand-name">Monitoring</span>
       </div>
       <div className="login-card">
         <div className="login-icon"><ShieldCheck size={22} /></div>
@@ -879,9 +950,9 @@ function OverviewPage({ staff }: { staff: boolean }) {
               <h2>{staff ? "Campus health" : "Network availability"}</h2>
               <p>{staff ? "Device status across monitored locations" : "Aggregate status from recent device observations"}</p>
             </div>
-            {staff && <button className="text-button" onClick={() => window.location.assign("/devices")}>
+            {staff && <NavLink className="text-button" to="/devices">
               View devices <ArrowRight size={14} />
-            </button>}
+            </NavLink>}
           </div>
           {overview.isLoading ? (
             <div className="panel-loading"><LoaderCircle size={18} className="spin" /> Loading monitoring data</div>
@@ -996,7 +1067,7 @@ function StatCard({
   );
 }
 
-function DevicesPage() {
+function DevicesPage({ canManage }: { canManage: boolean }) {
   const [modalOpen, setModalOpen] = useState(false);
   const [search, setSearch] = useState("");
   const devices = useQuery({
@@ -1017,8 +1088,12 @@ function DevicesPage() {
       <PageHeading
         eyebrow="Inventory"
         title="Devices"
-        description="Register network equipment and configure the checks that measure it."
-        action={<button className="primary-button" onClick={() => setModalOpen(true)}><Plus size={16} /> Add device</button>}
+        description={canManage
+          ? "Register network equipment and configure the checks that measure it."
+          : "Browse network equipment and review the checks that measure it."}
+        action={canManage
+          ? <button className="primary-button" onClick={() => setModalOpen(true)}><Plus size={16} /> Add device</button>
+          : undefined}
       />
       <div className="toolbar">
         <label className="search-box">
@@ -1045,15 +1120,19 @@ function DevicesPage() {
           <EmptyState
             icon={HardDrive}
             title={search ? "No matching devices" : "Your inventory is empty"}
-            description={search ? "Try another name, location or campus." : "Start with a campus device. Checks use approved network targets only."}
-            action={!search ? <button className="secondary-button" onClick={() => setModalOpen(true)}><Plus size={15} /> Register first device</button> : undefined}
+            description={search
+              ? "Try another name, location or campus."
+              : canManage
+                ? "Start with a campus device. Checks use approved network targets only."
+                : "No devices have been registered in this workspace yet."}
+            action={!search && canManage ? <button className="secondary-button" onClick={() => setModalOpen(true)}><Plus size={15} /> Register first device</button> : undefined}
           />
         ) : (
           <DeviceTable devices={visibleDevices} />
         )}
       </section>
       <p className="data-footnote"><ShieldCheck size={14} /> Only approved hostnames and ports can be monitored.</p>
-      {modalOpen && (
+      {canManage && modalOpen && (
         <DeviceModal
           onClose={() => setModalOpen(false)}
           onCreated={async () => {
@@ -1106,6 +1185,7 @@ function DeviceTable({ devices }: { devices: Device[] }) {
 }
 
 function DeviceModal({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
+  const dialogRef = useModalAccessibility(onClose);
   const campuses = useQuery({
     queryKey: ["campuses"],
     queryFn: () => api<{ campuses: Campus[] }>("/campuses"),
@@ -1148,7 +1228,14 @@ function DeviceModal({ onClose, onCreated }: { onClose: () => void; onCreated: (
 
   return (
     <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="device-modal-title">
+      <section
+        ref={dialogRef}
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="device-modal-title"
+        tabIndex={-1}
+      >
         <div className="modal-heading">
           <div><p className="eyebrow">Inventory</p><h2 id="device-modal-title">Add a device</h2></div>
           <button className="icon-button" aria-label="Close dialog" onClick={onClose}><X size={18} /></button>
@@ -1217,7 +1304,7 @@ function DeviceModal({ onClose, onCreated }: { onClose: () => void; onCreated: (
   );
 }
 
-function DevicePage() {
+function DevicePage({ canManage }: { canManage: boolean }) {
   const { deviceId = "" } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const defaultHistoryWindow = useMemo(() => {
@@ -1350,14 +1437,23 @@ function DevicePage() {
       <section className="panel checks-panel">
         <div className="panel-heading">
           <div><h2>Monitoring checks</h2><p>TCP, HTTP, DNS and SNMP observations</p></div>
-          <button className="secondary-button" onClick={() => setAddCheckOpen(true)}><Plus size={15} /> Add check</button>
+          {canManage && <button className="secondary-button" onClick={() => setAddCheckOpen(true)}><Plus size={15} /> Add check</button>}
         </div>
         {checks.isLoading ? (
           <div className="panel-loading"><LoaderCircle size={18} className="spin" /> Loading checks</div>
         ) : checks.isError ? (
           <LoadError onRetry={() => void checks.refetch()} />
         ) : checkRows.length === 0 ? (
-          <EmptyState icon={Activity} title="No checks configured" description="Add a TCP, HTTP, DNS or SNMP check to start collecting actual observations." action={<button className="secondary-button" onClick={() => setAddCheckOpen(true)}><Plus size={15} /> Configure first check</button>} />
+          <EmptyState
+            icon={Activity}
+            title="No checks configured"
+            description={canManage
+              ? "Add a TCP, HTTP, DNS or SNMP check to start collecting actual observations."
+              : "A network administrator can configure a TCP, HTTP, DNS or SNMP check for this device."}
+            action={canManage
+              ? <button className="secondary-button" onClick={() => setAddCheckOpen(true)}><Plus size={15} /> Configure first check</button>
+              : undefined}
+          />
         ) : (
           <div className="check-list">
             {checkRows.map((check) => {
@@ -1397,14 +1493,16 @@ function DevicePage() {
                     {check.latencyMs !== null && <strong>{check.latencyMs}<small> ms</small></strong>}
                     <span>{check.value ? `${check.value} ${check.unit ?? ""}` : "No value"}</span>
                   </div>
-                  <button
-                    className="secondary-button run-button"
-                    onClick={() => runCheck.mutate(check.id)}
-                    disabled={runCheck.isPending || Boolean(run && ["queued", "running"].includes(run.status))}
-                  >
-                    {runCheck.isPending ? <LoaderCircle size={14} className="spin" /> : <Activity size={14} />}
-                    Run now
-                  </button>
+                  {canManage && (
+                    <button
+                      className="secondary-button run-button"
+                      onClick={() => runCheck.mutate(check.id)}
+                      disabled={runCheck.isPending || Boolean(run && ["queued", "running"].includes(run.status))}
+                    >
+                      {runCheck.isPending ? <LoaderCircle size={14} className="spin" /> : <Activity size={14} />}
+                      Run now
+                    </button>
+                  )}
                 </article>
               );
             })}
@@ -1558,7 +1656,7 @@ function DevicePage() {
           </>
         ) : null}
       </section>
-      {addCheckOpen && <AddCheckModal device={device} onClose={() => setAddCheckOpen(false)} onCreated={async () => {
+      {canManage && addCheckOpen && <AddCheckModal device={device} onClose={() => setAddCheckOpen(false)} onCreated={async () => {
         setAddCheckOpen(false);
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ["checks", deviceId] }),
@@ -2271,15 +2369,68 @@ function ProblemReportsPage({ staff, userId }: { staff: boolean; userId: string 
           }}
         />
       )}
-      {createOpen && options.isLoading && (
-        <div className="modal-backdrop">
-          <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="new-report-loading">
-            <div className="panel-loading" id="new-report-loading"><LoaderCircle size={18} className="spin" /> Loading report options</div>
-          </section>
-        </div>
+      {createOpen && !options.data && (options.isLoading || options.isError) && (
+        <ProblemReportOptionsDialog
+          hasError={options.isError}
+          retrying={options.isFetching}
+          onClose={() => setCreateOpen(false)}
+          onRetry={() => void options.refetch()}
+        />
       )}
-      {createOpen && options.isError && <p className="form-error" role="alert">Could not load report options. Refresh the page and try again.</p>}
     </>
+  );
+}
+
+function ProblemReportOptionsDialog({
+  hasError,
+  retrying,
+  onClose,
+  onRetry,
+}: {
+  hasError: boolean;
+  retrying: boolean;
+  onClose: () => void;
+  onRetry: () => void;
+}) {
+  const dialogRef = useModalAccessibility(onClose);
+  const title = hasError ? "Report form unavailable" : "Loading report options";
+
+  return (
+    <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+      <section
+        ref={dialogRef}
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="report-options-dialog-title"
+        tabIndex={-1}
+      >
+        <div className="modal-heading">
+          <h2 id="report-options-dialog-title">{title}</h2>
+          <button className="icon-button" aria-label="Close dialog" onClick={onClose}>
+            <X size={18} />
+          </button>
+        </div>
+        {hasError ? (
+          <p className="form-error" role="alert">
+            Could not load report options. Check your connection and try again.
+          </p>
+        ) : (
+          <div className="panel-loading" role="status">
+            <LoaderCircle size={18} className="spin" /> Loading report options
+          </div>
+        )}
+        <div className="modal-actions">
+          <button type="button" className="secondary-button" onClick={onClose}>Close</button>
+          {hasError && (
+            <button type="button" className="primary-button" onClick={onRetry} disabled={retrying}>
+              {retrying ? <LoaderCircle size={15} className="spin" /> : <RefreshCw size={15} />}
+              {retrying ? "Retrying" : "Retry"}
+            </button>
+          )}
+        </div>
+      </section>
+    </div>
   );
 }
 
@@ -2292,6 +2443,7 @@ function CreateProblemReportModal({
   onClose: () => void;
   onCreated: (report: ProblemReport) => void;
 }) {
+  const dialogRef = useModalAccessibility(onClose);
   const [subject, setSubject] = useState("");
   const [description, setDescription] = useState("");
   const [categoryKey, setCategoryKey] = useState(options.categories[0]?.key ?? "");
@@ -2322,7 +2474,14 @@ function CreateProblemReportModal({
 
   return (
     <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="problem-report-modal-title">
+      <section
+        ref={dialogRef}
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="problem-report-modal-title"
+        tabIndex={-1}
+      >
         <div className="modal-heading">
           <div><p className="eyebrow">Support</p><h2 id="problem-report-modal-title">Report a network problem</h2></div>
           <button className="icon-button" aria-label="Close dialog" onClick={onClose}><X size={18} /></button>
@@ -2340,7 +2499,7 @@ function CreateProblemReportModal({
           create.mutate();
         }}>
           <label htmlFor="problem-report-subject">Subject</label>
-          <input id="problem-report-subject" required maxLength={160} value={subject} onChange={(event) => setSubject(event.target.value)} placeholder="Short summary of the problem" />
+          <input id="problem-report-subject" autoFocus required maxLength={160} value={subject} onChange={(event) => setSubject(event.target.value)} placeholder="Short summary of the problem" />
           <label htmlFor="problem-report-description">What happened?</label>
           <textarea id="problem-report-description" required maxLength={4_000} rows={4} value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Include symptoms, affected services and what you have already tried." />
           <div className="form-two-columns">
@@ -2709,6 +2868,7 @@ function CheckKindIcon({ kind }: { kind: Check["kind"] }) {
 }
 
 function AddCheckModal({ device, onClose, onCreated }: { device: Device; onClose: () => void; onCreated: () => void }) {
+  const dialogRef = useModalAccessibility(onClose);
   const [kind, setKind] = useState<Check["kind"]>("tcp");
   const [host, setHost] = useState(device.hostname);
   const [port, setPort] = useState(kind === "tcp" ? "443" : "80");
@@ -2743,7 +2903,14 @@ function AddCheckModal({ device, onClose, onCreated }: { device: Device; onClose
 
   return (
     <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="check-modal-title">
+      <section
+        ref={dialogRef}
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="check-modal-title"
+        tabIndex={-1}
+      >
         <div className="modal-heading"><div><p className="eyebrow">Monitoring</p><h2 id="check-modal-title">Configure a check</h2></div><button className="icon-button" aria-label="Close dialog" onClick={onClose}><X size={18} /></button></div>
         <p className="modal-intro">Targets must match the approved probe host and port lists.</p>
         <form className="modal-form" onSubmit={(event) => { event.preventDefault(); setError(""); createCheck.mutate(); }}>
@@ -3926,6 +4093,9 @@ function CampusEditorModal({
       setError(requestError instanceof Error ? requestError.message : "Could not save this campus");
     },
   });
+  const dialogRef = useModalAccessibility(() => {
+    if (!saveCampus.isPending) onClose();
+  });
 
   function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -3948,12 +4118,14 @@ function CampusEditorModal({
   return (
     <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
       <section
+        ref={dialogRef}
         className="modal-card"
         role="dialog"
         aria-modal="true"
         aria-labelledby="campus-editor-title"
         aria-describedby="campus-editor-intro"
         aria-busy={saveCampus.isPending}
+        tabIndex={-1}
       >
         <div className="modal-heading">
           <div>
