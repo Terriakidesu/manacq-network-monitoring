@@ -34,7 +34,7 @@ if (process.env.NODE_ENV === "production") {
       },
       {
         name: "API",
-        command: [bun, "--watch", "apps/api/src/index.ts"],
+        command: [bun, "apps/api/src/index.ts"],
       },
       {
         name: "Web app",
@@ -42,7 +42,7 @@ if (process.env.NODE_ENV === "production") {
       },
       {
         name: "Worker",
-        command: [bun, "--watch", "apps/worker/src/index.ts"],
+        command: [bun, "apps/worker/src/index.ts"],
       },
     ] as const;
 
@@ -105,7 +105,7 @@ if (process.env.NODE_ENV === "production") {
             console.error(`${child.name} stopped unexpectedly (exit ${code}).`);
             exitCode = code || 1;
             stopAll("SIGTERM");
-          } else if (!requestedStop && code !== 0) {
+          } else if (!requestedStop && exitCode === 0 && code !== 0) {
             exitCode = code;
           }
         }),
