@@ -47,3 +47,19 @@ yarn-error.log*
 **/*.log
 package-lock.json
 **/*.bun
+
+# Generated CHED/OAS report exports
+/docs/Manacq-CHED-Status-2-4-5-6-Evidence.docx
+/docs/Manacq-CHED-Status-2-4-5-6-Evidence.pdf
+/docs/Manacq-CHED-Proposal-Status-2-Full-System-Modules.docx
+/docs/Manacq-CHED-Proposal-Status-2-Full-System-Modules.pdf
+/docs/Manacq-CHED-Proposal-Status-4-Existing-Tool-Integration.docx
+/docs/Manacq-CHED-Proposal-Status-4-Existing-Tool-Integration.pdf
+/docs/Manacq-CHED-Proposal-Status-5-Security-Compliance.docx
+/docs/Manacq-CHED-Proposal-Status-5-Security-Compliance.pdf
+/docs/Manacq-CHED-Proposal-Status-6-NFRs.docx
+/docs/Manacq-CHED-Proposal-Status-6-NFRs.pdf
+/docs/Manacq-CHED-Proposal-Status-7-Technical-Dependencies.docx
+/docs/Manacq-CHED-Proposal-Status-7-Technical-Dependencies.pdf
+/docs/Manacq-OAS-Tech-Stack-Justification.docx
+/docs/Manacq-OAS-Tech-Stack-Justification.pdf
