@@ -10,19 +10,9 @@ if (process.env.NODE_ENV === "production") {
     process.exitCode = 1;
   } else {
     const root = resolve(import.meta.dir, "..");
-    const configuredHosts = (process.env.PROBE_ALLOWED_HOSTS ?? "localhost,127.0.0.1")
-      .split(",")
-      .map((host) => host.trim())
-      .filter(Boolean);
-    const configuredPorts = (process.env.PROBE_ALLOWED_PORTS ?? "80,443,53,161")
-      .split(",")
-      .map((port) => Number(port.trim()))
-      .filter((port) => Number.isInteger(port) && port >= 1 && port <= 65_535);
     const env = {
       ...process.env,
       NODE_ENV: "development",
-      PROBE_ALLOWED_HOSTS: [...new Set([...configuredHosts, "127.0.0.1"])].join(","),
-      PROBE_ALLOWED_PORTS: [...new Set([...configuredPorts, fixturePort])].join(","),
       SNMP_COMMUNITY: process.env.SNMP_COMMUNITY?.trim() || "fixture-community",
       SNMP_FIXTURE_PORT: String(fixturePort),
     };

@@ -39,6 +39,7 @@ declare module "net-snmp" {
     Boolean: number;
     Integer: number;
     OctetString: number;
+    OID: number;
     Counter: number;
     Gauge: number;
     TimeTicks: number;

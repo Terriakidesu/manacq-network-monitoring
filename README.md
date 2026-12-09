@@ -81,7 +81,7 @@ bun run demo
 
 Open [http://127.0.0.1:5173](http://127.0.0.1:5173) and sign in with the administrator account. The demo starts the API, web app, worker, and simulated SNMP device; press Ctrl+C in that terminal to stop them.
 
-The demo runner adds `127.0.0.1` and the simulator port to the child processes' probe allowlists and supplies a local SNMP community if `SNMP_COMMUNITY` is unset. These changes apply only to the child processes and do not modify `.env`. The demo runner refuses to start with `NODE_ENV=production`.
+The demo runner supplies a local SNMP community if `SNMP_COMMUNITY` is unset. These changes apply only to the child processes and do not modify `.env`. The demo runner refuses to start with `NODE_ENV=production`.
 
 ## Explore SNMP data
 
@@ -133,13 +133,12 @@ The root `.env.example` documents the common local settings. Important variables
 | `API_HOST`, `API_PORT` | API bind address and port; default to `127.0.0.1` and `3001` |
 | `SESSION_TTL_HOURS` | Session lifetime; defaults to `12` hours |
 | `WORKER_ID`, `WORKER_CONCURRENCY` | Worker identity and concurrency; concurrency defaults to `4` |
-| `PROBE_ALLOWED_HOSTS`, `PROBE_ALLOWED_PORTS` | Explicit targets permitted for probes; defaults allow loopback hosts and ports `80,443,53,161` in development |
 | `SNMP_COMMUNITY` | SNMPv2c community supplied to the worker; it is not stored in check definitions |
 | `MONITORING_ADMIN_PASSWORD` | Bootstrap-only secret used to create the initial administrator |
 | `TEST_DATABASE_URL` | Optional disposable PostgreSQL database for integration tests and the analytics load harness |
 | `SNMP_FIXTURE_PORT`, `SNMP_FIXTURE_INTERVAL_MS` | Optional SNMP simulator port and update interval |
 
-Configure `PROBE_ALLOWED_HOSTS` and `PROBE_ALLOWED_PORTS` to explicitly approve probe targets. Production must use an explicit allowlist; do not expose broad or untrusted targets.
+Probe checks can target any reachable hostname and valid port. Because the API and worker can make network requests to those targets, keep them on trusted networks and use host/firewall egress rules if you need to restrict where probes can connect.
 
 ## Commands
 

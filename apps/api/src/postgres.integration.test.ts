@@ -33,8 +33,6 @@ const app = repository
       repository,
       nodeEnv: "test",
       probePolicy: {
-        allowedHosts: ["127.0.0.1", "localhost"],
-        allowedPorts: [80, 443, 161, 18_080],
         timeoutMs: 1_000,
       },
     })
@@ -651,6 +649,8 @@ integration("PostgreSQL-backed inventory and session integration", () => {
       result: "success" | "failure" | "unknown",
       latencyMs: number | null,
       detail: string | null = null,
+      value: string | null = null,
+      unit: string | null = null,
     ) => {
       const runs = await database!<{ id: string }[]>`
         INSERT INTO check_runs (check_id, source, status, queued_at, completed_at)
@@ -659,11 +659,11 @@ integration("PostgreSQL-backed inventory and session integration", () => {
       `;
       await database!`
         INSERT INTO observations (
-          check_id, run_id, observed_at, result, latency_ms, source, detail
+          check_id, run_id, observed_at, result, latency_ms, source, detail, value_text, unit
         )
         VALUES (
           ${createdCheck.id}, ${runs[0]!.id}, ${observedAt},
-          ${result}, ${latencyMs}, ${source}, ${detail}
+          ${result}, ${latencyMs}, ${source}, ${detail}, ${value}, ${unit}
         )
       `;
     };
@@ -682,7 +682,7 @@ integration("PostgreSQL-backed inventory and session integration", () => {
     );
     await insertObservation("scheduled", successAt, "success", 20);
     await insertObservation("scheduled", unknownAt, "unknown", null);
-    await insertObservation("scheduled", failureAt, "failure", 80, "HTTP status 503");
+    await insertObservation("scheduled", failureAt, "failure", 80, "HTTP status 503", "503", "HTTP status");
     await insertObservation("manual", manualAt, "success", 5);
 
     const outageOpenedAt = new Date(firstDay.getTime() + 40 * 60 * 60 * 1_000);
@@ -720,6 +720,8 @@ integration("PostgreSQL-backed inventory and session integration", () => {
       samples: {
         checkKind: string;
         result: string;
+        value: string | null;
+        unit: string | null;
         detail: string | null;
       }[];
       samplesTruncated: boolean;
@@ -740,6 +742,8 @@ integration("PostgreSQL-backed inventory and session integration", () => {
     expect(history.samples).toContainEqual({
       checkKind: "http",
       result: "failure",
+      value: "503",
+      unit: "HTTP status",
       detail: "HTTP status 503",
     });
     expect(history.incidentsTruncated).toBe(false);

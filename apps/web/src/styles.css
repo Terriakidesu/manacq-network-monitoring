@@ -387,12 +387,16 @@ a { color: inherit; text-decoration: none; }
 .check-title-row > strong { color: #4c5e70; font-size: 10px; font-weight: 650; }
 .check-title-row .health-pill { font-size: 8px; padding: 5px 7px; }
 .check-target { color: #748394; display: block; font-size: 9px; margin-top: 5px; overflow-wrap: anywhere; }
+.check-oid { color: var(--muted); display: block; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 10px; margin-top: 2px; overflow-wrap: anywhere; }
 .check-meta { color: #a1abb4; display: block; font-size: 8px; margin-top: 4px; }
 .check-detail { color: #b46e61; display: block; font-size: 9px; margin-top: 5px; }
-.check-result { align-items: flex-end; display: flex; flex-direction: column; gap: 4px; min-width: 80px; }
+.check-result { align-items: flex-end; display: flex; flex-direction: column; gap: 4px; max-width: 250px; min-width: 80px; }
 .check-result strong { color: #4e6472; font: 650 15px var(--font-ui); font-variant-numeric: tabular-nums; }
 .check-result strong small { color: #9aa5af; font: 9px var(--font-ui); }
-.check-result > span { color: #96a2ac; font-size: 8px; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.check-result > span { color: #596a60; font-size: 11px; max-width: 250px; overflow-wrap: anywhere; text-align: right; }
+.check-result.check-result-snmp { max-width: 320px; min-width: 120px; }
+.check-result-snmp .check-value { color: var(--ink); font-size: 15px; line-height: 1.35; max-width: 100%; overflow-wrap: anywhere; text-align: right; }
+.check-result-snmp > .check-response-time { color: var(--muted); font-size: 10px; max-width: 100%; }
 .run-button { flex: 0 0 auto; min-height: 30px; padding: 0 9px; }
 .run-status { align-items: center; display: inline-flex; font-size: 8px; gap: 4px; margin-top: 6px; }
 .run-queued, .run-running { color: #a17736; }
@@ -674,7 +678,9 @@ a { color: inherit; text-decoration: none; }
   .check-row { align-items: flex-start; gap: 9px; position: relative; }
   .check-kind-icon { height: 31px; width: 31px; }
   .check-result { align-items: flex-end; min-width: 54px; }
-  .check-result > span { max-width: 74px; text-align: right; }
+  .check-result > span { max-width: 110px; text-align: right; }
+  .check-result.check-result-snmp { max-width: 40vw; min-width: 0; }
+  .check-result-snmp .check-value { font-size: 13px; max-width: 130px; }
   .run-button { bottom: 10px; min-height: 27px; position: absolute; right: 0; }
   .check-main { padding-bottom: 22px; }
   .diagnostics-grid { grid-template-columns: 1fr; }
@@ -915,13 +921,14 @@ button:active:not(:disabled), a:active { transform: scale(.98); transition: tran
 .history-chart-title { align-items: baseline; display: flex; flex-wrap: wrap; gap: 5px 12px; justify-content: space-between; margin-bottom: 7px; }
 .history-chart-title strong { color: #34483c; font-size: 13px; }
 .history-chart-title span { color: var(--muted); font-size: 11px; }
+.history-chart-title code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; overflow-wrap: anywhere; }
 .history-chart { display: block; height: auto; max-width: 100%; min-width: 620px; overflow: visible; width: 100%; }
 .history-chart-block { overflow-x: auto; overscroll-behavior-inline: contain; }
 .analytics-trend-grid { display: grid; gap: 15px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0 0 16px; }
 .analytics-trend-panel { min-width: 0; overflow: hidden; padding: 17px 18px 14px; }
 .analytics-svg-chart { min-width: 520px; }
 .chart-gridline { stroke: #e6ebe6; stroke-width: 1; }
-.chart-axis-label { fill: #596a60; font-family: var(--font-ui); font-size: 10px; }
+.chart-axis-label { fill: #596a60; font-family: var(--font-ui); font-size: 10px; font-variant-numeric: tabular-nums; }
 .history-success-bar { fill: #39805c; }
 .history-failure-bar { fill: #b6544d; }
 .history-unknown-bar { fill: #b58a3e; }
@@ -930,6 +937,8 @@ button:active:not(:disabled), a:active { transform: scale(.98); transition: tran
 .history-p95-line { fill: none; stroke: #457c9a; stroke-dasharray: 5 4; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2; }
 .history-average-point { fill: #28694b; stroke: #fff; stroke-width: 1; }
 .history-p95-point { fill: #457c9a; stroke: #fff; stroke-width: 1; }
+.history-value-line { fill: none; stroke: #2e684b; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2.3; }
+.history-value-point { fill: #2e684b; cursor: help; stroke: #fff; stroke-width: 1.5; }
 .history-chart-legend { align-items: center; color: var(--muted); display: flex; flex-wrap: wrap; font-size: 11px; gap: 9px 17px; margin: 8px 0 2px; }
 .history-chart-legend span { align-items: center; display: inline-flex; gap: 6px; }
 .history-chart-legend i { border-radius: 3px; display: inline-block; height: 9px; width: 9px; }
@@ -939,10 +948,13 @@ button:active:not(:disabled), a:active { transform: scale(.98); transition: tran
 .legend-gap { background: #fff; border: 1px dashed #859388; }
 .legend-average { background: #28694b; }
 .legend-p95 { background: #457c9a; }
+.legend-value { background: #2e684b; }
 .history-chart-empty { align-items: center; background: #f7f9f6; border: 1px dashed #cbd5cd; border-radius: 8px; color: var(--muted); display: flex; font-size: 13px; justify-content: center; margin-top: 12px; min-height: 100px; padding: 20px; text-align: center; }
 .history-table-disclosure { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 12px; }
 .history-table-disclosure summary { color: #34483c; cursor: pointer; font-size: 12px; font-weight: 600; min-height: 40px; padding: 9px 0; }
 .history-data-table { min-width: 750px; }
+.history-observation-table { min-width: 950px; }
+.history-oid-label { color: var(--muted); display: block; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 10px; margin-top: 2px; overflow-wrap: anywhere; }
 .analytics-filter-footer { align-items: center; display: flex; flex-wrap: wrap; gap: 8px 16px; justify-content: space-between; }
 .analytics-reset-button { color: var(--green); }
 .evidence-open-link { align-self: flex-start; margin-top: 3px; text-decoration: none; }

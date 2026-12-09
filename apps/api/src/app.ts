@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { Elysia, t } from "elysia";
 import { createDatabase } from "../../../packages/database/src";
 import {
-  assertApprovedProbeTarget,
+  assertValidProbeTarget,
   type ProbeKind,
   type ProbePolicy,
 } from "../../../packages/probes/src";
@@ -14,6 +14,7 @@ import type {
   MonitoringAnalytics,
   MonitoringAnalyticsFilters,
   NewCheck,
+  NewDevice,
   ObservationHistoryFilters,
   ProblemReportFilters,
   ProblemReportState,
@@ -330,16 +331,7 @@ function isStaffRole(role: UserRole): boolean {
 }
 
 function makeProbePolicy(): ProbePolicy {
-  const production = process.env.NODE_ENV === "production";
   return {
-    allowedHosts: (process.env.PROBE_ALLOWED_HOSTS ?? (production ? "" : "localhost,127.0.0.1"))
-      .split(",")
-      .map((host) => host.trim())
-      .filter(Boolean),
-    allowedPorts: (process.env.PROBE_ALLOWED_PORTS ?? "80,443,53,161")
-      .split(",")
-      .map((port) => Number(port.trim()))
-      .filter((port) => Number.isInteger(port) && port >= 1 && port <= 65_535),
     timeoutMs: 5_000,
   };
 }
@@ -772,6 +764,49 @@ export function createApiApp(options: ApiOptions = {}) {
         }),
       },
     )
+    .patch(
+      "/api/v1/devices/:id",
+      async ({ body, params, request, set }) => {
+        if (!repository) return unavailable;
+        const { user } = await authState(request);
+        if (!user || !isProtectedRole(user.role)) {
+          set.status = 403;
+          return { error: { code: "FORBIDDEN", message: "Administrator permission required" } };
+        }
+        const input: NewDevice = {
+          ...body,
+          name: body.name.trim(),
+          hostname: body.hostname.trim(),
+          location: body.location?.trim() ?? "",
+          model: body.model?.trim() ?? "",
+        };
+        if (!input.name || !input.hostname) {
+          set.status = 422;
+          return { error: { code: "INVALID_DEVICE_DETAILS", message: "Enter a device name and hostname" } };
+        }
+        if (!(await repository.listCampuses()).some(({ id }) => id === input.campusId)) {
+          set.status = 422;
+          return { error: { code: "INVALID_CAMPUS", message: "Choose an existing campus" } };
+        }
+        const device = await repository.updateDevice(params.id, input);
+        if (!device) {
+          set.status = 404;
+          return { error: { code: "DEVICE_NOT_FOUND", message: "Device not found" } };
+        }
+        return device;
+      },
+      {
+        params: t.Object({ id: t.String({ format: "uuid" }) }),
+        body: t.Object({
+          campusId: t.String({ format: "uuid" }),
+          name: t.String({ minLength: 1, maxLength: 120 }),
+          hostname: t.String({ minLength: 1, maxLength: 253 }),
+          location: t.Optional(t.String({ maxLength: 160 })),
+          model: t.Optional(t.String({ maxLength: 120 })),
+          fixture: t.Optional(t.Boolean()),
+        }),
+      },
+    )
     .get("/api/v1/devices/:id/checks", async ({ params, request, set }) => {
       if (!repository) return unavailable;
       const { user } = await authState(request);
@@ -794,16 +829,16 @@ export function createApiApp(options: ApiOptions = {}) {
         }
         const target = body.target as Record<string, unknown>;
         try {
-          assertApprovedProbeTarget(
-            { ...target, kind: body.kind } as Parameters<typeof assertApprovedProbeTarget>[0],
+          assertValidProbeTarget(
+            { ...target, kind: body.kind } as Parameters<typeof assertValidProbeTarget>[0],
             probePolicy,
           );
         } catch (error) {
           set.status = 422;
           return {
             error: {
-              code: "PROBE_TARGET_NOT_APPROVED",
-              message: error instanceof Error ? error.message : "Probe target is not approved",
+              code: "PROBE_TARGET_INVALID",
+              message: error instanceof Error ? error.message : "Probe target is invalid",
             },
           };
         }

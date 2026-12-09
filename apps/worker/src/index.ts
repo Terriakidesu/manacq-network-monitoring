@@ -22,16 +22,7 @@ export interface ClaimedRun {
 const workerId = process.env.WORKER_ID?.trim() || `worker-${crypto.randomUUID()}`;
 const configuredConcurrency = Number(process.env.WORKER_CONCURRENCY ?? 4);
 const concurrency = Math.min(Math.max(Math.floor(configuredConcurrency) || 1, 1), 32);
-const production = process.env.NODE_ENV === "production";
 const probePolicy: ProbePolicy = {
-  allowedHosts: (process.env.PROBE_ALLOWED_HOSTS ?? (production ? "" : "localhost,127.0.0.1"))
-    .split(",")
-    .map((host) => host.trim())
-    .filter(Boolean),
-  allowedPorts: (process.env.PROBE_ALLOWED_PORTS ?? "80,443,53,161")
-    .split(",")
-    .map((port) => Number(port.trim()))
-    .filter((port) => Number.isInteger(port) && port >= 1 && port <= 65_535),
   timeoutMs: 5_000,
 };
 

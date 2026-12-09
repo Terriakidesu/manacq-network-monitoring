@@ -154,6 +154,20 @@ class FakeRepository implements AppRepository {
     return device;
   }
 
+  async updateDevice(id: string, input: NewDevice) {
+    const device = this.devices.find((candidate) => candidate.id === id);
+    const campus = this.campuses.find(({ id: campusId }) => campusId === input.campusId);
+    if (!device || !campus) return null;
+    Object.assign(device, {
+      ...input,
+      location: input.location ?? "",
+      model: input.model ?? "",
+      fixture: input.fixture ?? false,
+      campusName: campus.name,
+    });
+    return device;
+  }
+
   async listChecks(deviceId: string): Promise<CheckSummary[]> {
     return this.checks.filter((check) => check.deviceId === deviceId);
   }
@@ -707,8 +721,6 @@ function startApp() {
     repository,
     nodeEnv: "test",
     probePolicy: {
-      allowedHosts: ["localhost", "127.0.0.1"],
-      allowedPorts: [80, 443, 161, 8080],
       timeoutMs: 500,
     },
   });
@@ -831,6 +843,81 @@ describe("versioned API security and health", () => {
       headers,
     });
     expect(run.status).toBe(403);
+  });
+
+  test("administrators can edit device details while agents cannot", async () => {
+    startApp();
+    const campus = await repository.createCampus("North", "north", "UTC");
+    const device = await repository.createDevice({
+      campusId: campus.id,
+      name: "Router",
+      hostname: "router.old.local",
+    });
+    const admin = await signIn();
+    const adminHeaders = {
+      cookie: `monitor_session=${admin.sessionCookie}; monitor_csrf=${admin.csrfCookie}`,
+      "x-csrf-token": admin.csrfCookie,
+    };
+    const payload = {
+      campusId: campus.id,
+      name: "Router 1",
+      hostname: "router-1.local",
+      location: "Building A",
+      model: "Infinix",
+      fixture: false,
+    };
+    const updated = await request(`/api/v1/devices/${device.id}`, {
+      method: "PATCH",
+      headers: adminHeaders,
+      body: JSON.stringify(payload),
+    });
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject(payload);
+
+    const agentSession = await signIn("agent");
+    const agentHeaders = {
+      cookie: `monitor_session=${agentSession.sessionCookie}; monitor_csrf=${agentSession.csrfCookie}`,
+      "x-csrf-token": agentSession.csrfCookie,
+    };
+    expect((await request(`/api/v1/devices/${device.id}`, {
+      method: "PATCH",
+      headers: agentHeaders,
+      body: JSON.stringify(payload),
+    })).status).toBe(403);
+  });
+
+  test("administrators can save checks for targets without an environment allowlist", async () => {
+    startApp();
+    const signedIn = await signIn();
+    const headers = {
+      cookie: `monitor_session=${signedIn.sessionCookie}; monitor_csrf=${signedIn.csrfCookie}`,
+      "x-csrf-token": signedIn.csrfCookie,
+    };
+    const response = await request(
+      "/api/v1/devices/45c8a4d0-19dd-468a-b8da-e86517523240/checks",
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          kind: "snmp",
+          target: {
+            host: "10.214.217.233",
+            port: 1161,
+            oid: "1.3.6.1.2.1.1.3.0",
+          },
+        }),
+      },
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      kind: "snmp",
+      target: {
+        host: "10.214.217.233",
+        port: 1161,
+        oid: "1.3.6.1.2.1.1.3.0",
+      },
+    });
   });
 
   test("Argon2id login rotates into an HttpOnly session and logout revokes it", async () => {
@@ -1247,6 +1334,8 @@ describe("versioned API security and health", () => {
         result: "failure",
         source: "scheduled",
         latencyMs: 22,
+        value: "503",
+        unit: "HTTP status",
         detail: "HTTP status 503",
       }],
       samplesTruncated: false,
@@ -1264,7 +1353,7 @@ describe("versioned API security and health", () => {
       kind: "history",
       bucketSeconds: 60,
       buckets: [{ successSamples: 1, failureSamples: 1, averageLatencyMs: 22 }],
-      samples: [{ checkKind: "http", detail: "HTTP status 503" }],
+      samples: [{ checkKind: "http", value: "503", unit: "HTTP status", detail: "HTTP status 503" }],
     });
 
     const reversed = await request(

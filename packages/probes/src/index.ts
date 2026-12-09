@@ -55,8 +55,6 @@ export function parseProbeTarget(
 }
 
 export interface ProbePolicy {
-  allowedHosts: string[];
-  allowedPorts: number[];
   timeoutMs: number;
   maxRedirects?: number;
 }
@@ -73,7 +71,23 @@ export interface ProbeObservation {
 const safeDetail = (message: string): string =>
   message.replace(/[\r\n\t]+/g, " ").slice(0, 240);
 
-export function assertApprovedProbeTarget(
+export function decodeSnmpCounter64(raw: unknown): string | null {
+  if (
+    !Buffer.isBuffer(raw) ||
+    raw.length === 0 ||
+    raw.length > 9 ||
+    (raw.length === 9 && raw[0] !== 0)
+  ) {
+    return null;
+  }
+
+  // BER encodes unsigned Counter64 values in the minimum number of
+  // octets, with a leading zero when needed to keep the value positive.
+  const bytes = raw.length === 9 ? raw.subarray(1) : raw;
+  return BigInt(`0x${bytes.toString("hex")}`).toString();
+}
+
+export function assertValidProbeTarget(
   target: ProbeTarget,
   policy: ProbePolicy,
 ): void {
@@ -95,18 +109,16 @@ export function assertApprovedProbeTarget(
         : 80;
   }
 
-  const allowed = policy.allowedHosts.map((item) => item.toLowerCase().replace(/\.$/, ""));
-  if (!host || !allowed.includes(host)) {
-    throw new Error("Target host is not in the approved probe host list");
+  if (!host) {
+    throw new Error("Probe target must include a hostname");
   }
   if (
     requestedPort !== undefined &&
     (!Number.isInteger(requestedPort) ||
       requestedPort < 1 ||
-      requestedPort > 65_535 ||
-      !policy.allowedPorts.includes(requestedPort))
+      requestedPort > 65_535)
   ) {
-    throw new Error("Target port is not in the approved probe port list");
+    throw new Error("Probe target port must be between 1 and 65535");
   }
   if (!Number.isFinite(policy.timeoutMs) || policy.timeoutMs < 100 || policy.timeoutMs > 30_000) {
     throw new Error("Probe timeout must be between 100 and 30000 milliseconds");
@@ -129,7 +141,7 @@ export async function runTcpProbe(
   policy: ProbePolicy,
 ): Promise<ProbeObservation> {
   const normalizedTarget = normalizeProbeTarget(target);
-  assertApprovedProbeTarget(normalizedTarget, policy);
+  assertValidProbeTarget(normalizedTarget, policy);
   if (!normalizedTarget.port) throw new Error("TCP checks require a port");
   const port = normalizedTarget.port;
   const started = performance.now();
@@ -174,7 +186,7 @@ export async function runHttpProbe(
   policy: ProbePolicy,
 ): Promise<ProbeObservation> {
   const normalizedTarget = normalizeProbeTarget(target);
-  assertApprovedProbeTarget(normalizedTarget, policy);
+  assertValidProbeTarget(normalizedTarget, policy);
   const port = normalizedTarget.port ?? (normalizedTarget.host.startsWith("https://") ? 443 : 80);
   const maxRedirects = Math.min(Math.max(policy.maxRedirects ?? 3, 0), 5);
   let current = new URL(
@@ -193,15 +205,15 @@ export async function runHttpProbe(
         : current.protocol === "https:"
           ? 443
           : 80;
-    const host = current.hostname.toLowerCase().replace(/\.$/, "");
     if (
       !["http:", "https:"].includes(current.protocol) ||
       current.username ||
       current.password ||
-      !policy.allowedHosts.map((item) => item.toLowerCase().replace(/\.$/, "")).includes(host) ||
-      !policy.allowedPorts.includes(currentPort)
+      !Number.isInteger(currentPort) ||
+      currentPort < 1 ||
+      currentPort > 65_535
     ) {
-      return failed(started, "HTTP target or redirect is not approved");
+      return failed(started, "HTTP target or redirect is invalid");
     }
 
     try {
@@ -249,7 +261,7 @@ export async function runDnsProbe(
   policy: ProbePolicy,
 ): Promise<ProbeObservation> {
   const normalizedTarget = normalizeProbeTarget(target);
-  assertApprovedProbeTarget(normalizedTarget, policy);
+  assertValidProbeTarget(normalizedTarget, policy);
   const started = performance.now();
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -283,11 +295,8 @@ export async function runSnmpProbe(
   community: string,
 ): Promise<ProbeObservation> {
   const normalizedTarget = normalizeProbeTarget(target);
-  assertApprovedProbeTarget(normalizedTarget, policy);
+  assertValidProbeTarget(normalizedTarget, policy);
   const port = normalizedTarget.port ?? 161;
-  if (!policy.allowedPorts.includes(port)) {
-    throw new Error("SNMP port is not in the approved probe port list");
-  }
   if (!normalizedTarget.oid || !/^(\d+\.)+\d+$/.test(normalizedTarget.oid)) {
     throw new Error("SNMP checks require a valid numeric OID");
   }
@@ -326,12 +335,14 @@ export async function runSnmpProbe(
 
       const raw: unknown = varbind.value;
       let value: string;
+      let unit = "SNMP value";
       if (varbind.type === snmp.ObjectType.Counter64) {
-        if (!Buffer.isBuffer(raw) || raw.length !== 8) {
+        const decoded = decodeSnmpCounter64(raw);
+        if (decoded === null) {
           resolve(failed(started, "SNMP Counter64 value was malformed"));
           return;
         }
-        value = raw.readBigUInt64BE().toString();
+        value = decoded;
       } else if (
         [
           snmp.ObjectType.Integer,
@@ -349,8 +360,36 @@ export async function runSnmpProbe(
           return;
         }
         value = String(raw);
+      } else if (varbind.type === snmp.ObjectType.OctetString) {
+        if (typeof raw === "string") {
+          value = raw;
+        } else if (Buffer.isBuffer(raw)) {
+          const decoded = raw.toString("utf8");
+          if (!Buffer.from(decoded, "utf8").equals(raw)) {
+            resolve(failed(started, "SNMP text value was not valid UTF-8"));
+            return;
+          }
+          value = decoded;
+        } else {
+          resolve(failed(started, "SNMP text value was malformed"));
+          return;
+        }
+        unit = "SNMP text";
+      } else if (varbind.type === snmp.ObjectType.OID) {
+        const candidate = typeof raw === "string"
+          ? raw
+          : Array.isArray(raw) &&
+              raw.every((arc) => typeof arc === "number" && Number.isInteger(arc) && arc >= 0)
+            ? raw.join(".")
+            : "";
+        if (!/^(\d+\.)+\d+$/.test(candidate)) {
+          resolve(failed(started, "SNMP object identifier was malformed"));
+          return;
+        }
+        value = candidate;
+        unit = "SNMP OID";
       } else {
-        resolve(failed(started, "SNMP value is not a supported numeric type"));
+        resolve(failed(started, "SNMP value has an unsupported type"));
         return;
       }
       resolve({
@@ -358,7 +397,7 @@ export async function runSnmpProbe(
         result: "success",
         latencyMs: Math.round(performance.now() - started),
         value,
-        unit: "SNMP value",
+        unit,
         detail: null,
       });
     });

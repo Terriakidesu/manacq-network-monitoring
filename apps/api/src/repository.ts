@@ -347,6 +347,8 @@ export interface ObservationHistorySample {
   result: "success" | "failure" | "unknown";
   source: "scheduled" | "manual";
   latencyMs: number | null;
+  value: string | null;
+  unit: string | null;
   detail: string | null;
 }
 
@@ -437,6 +439,7 @@ export interface AppRepository {
   updateCampus(id: string, name: string, slug: string, timezone: string): Promise<Campus | null>;
   listDevices(): Promise<DeviceSummary[]>;
   createDevice(input: NewDevice): Promise<DeviceSummary>;
+  updateDevice(id: string, input: NewDevice): Promise<DeviceSummary | null>;
   listChecks(deviceId: string): Promise<CheckSummary[]>;
   createCheck(deviceId: string, input: NewCheck): Promise<CheckSummary>;
   enqueueManualRun(checkId: string, userId: string): Promise<RunSummary | null>;
@@ -954,6 +957,22 @@ export class PostgresRepository implements AppRepository {
       FROM created d JOIN campuses c ON c.id = d.campus_id
     `;
     return mapDevice(rows[0]!);
+  }
+
+  async updateDevice(id: string, input: NewDevice): Promise<DeviceSummary | null> {
+    const rows = await this.sql<{ id: string }[]>`
+      UPDATE devices
+      SET campus_id = ${input.campusId},
+        name = ${input.name},
+        hostname = ${input.hostname},
+        location = ${input.location ?? ""},
+        model = ${input.model ?? ""},
+        is_fixture = ${input.fixture ?? false}
+      WHERE id = ${id}
+      RETURNING id
+    `;
+    if (!rows[0]) return null;
+    return (await this.listDevices()).find((device) => device.id === id) ?? null;
   }
 
   async listChecks(deviceId: string): Promise<CheckSummary[]> {
@@ -1543,10 +1562,12 @@ export class PostgresRepository implements AppRepository {
       result: "success" | "failure" | "unknown";
       source: "scheduled" | "manual";
       latency_ms: number | null;
+      value_text: string | null;
+      unit: string | null;
       detail: string | null;
     }[]>`
       SELECT o.observed_at, o.check_id, ch.kind AS check_kind, o.result,
-        o.source, o.latency_ms, o.detail
+        o.source, o.latency_ms, o.value_text, o.unit, o.detail
       FROM observations o
       JOIN checks ch ON ch.id = o.check_id
       JOIN devices d ON d.id = ch.device_id
@@ -1566,6 +1587,8 @@ export class PostgresRepository implements AppRepository {
       result: row.result,
       source: row.source,
       latencyMs: row.latency_ms,
+      value: row.value_text,
+      unit: row.unit,
       detail: row.detail,
     }));
     const incidentRows = await this.sql<ProblemReportIncidentLinkRow[]>`

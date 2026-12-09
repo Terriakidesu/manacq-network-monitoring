@@ -96,6 +96,105 @@ interface Check {
   detail: string | null;
 }
 
+interface SnmpMetricDefinition {
+  label: string;
+  numeric: boolean;
+  hidden?: boolean;
+  unit?: string;
+  scale?: number;
+  unavailableValues?: string[];
+}
+
+const snmpMetricDefinitions: Record<string, SnmpMetricDefinition> = {
+  "1.3.6.1.2.1.1.1.0": { label: "System description", numeric: false },
+  "1.3.6.1.2.1.1.2.0": { label: "System object ID", numeric: false },
+  "1.3.6.1.2.1.1.3.0": { label: "System uptime", numeric: true, unit: "s", scale: 0.01 },
+  "1.3.6.1.2.1.1.4.0": { label: "System contact", numeric: false },
+  "1.3.6.1.2.1.1.5.0": { label: "System name", numeric: false },
+  "1.3.6.1.2.1.1.6.0": { label: "System location", numeric: false },
+  "1.3.6.1.2.1.1.7.0": { label: "System services", numeric: true, hidden: true, unit: "service mask" },
+  "1.3.6.1.4.1.5380.1.16.10.1.0": { label: "Device model", numeric: false },
+  "1.3.6.1.4.1.5380.1.16.10.2.0": { label: "Manufacturer", numeric: false },
+  "1.3.6.1.4.1.5380.1.16.10.3.0": { label: "Android version", numeric: false, hidden: true },
+  "1.3.6.1.4.1.5380.1.16.10.4.0": { label: "Android API level", numeric: true, hidden: true },
+  "1.3.6.1.4.1.5380.1.16.10.5.0": { label: "Device serial", numeric: false },
+  "1.3.6.1.4.1.5380.1.16.2.1.0": { label: "Total memory", numeric: true, unit: "GiB", scale: 1 / 1_073_741_824 },
+  "1.3.6.1.4.1.5380.1.16.2.2.0": { label: "Available memory", numeric: true, unit: "GiB", scale: 1 / 1_073_741_824 },
+  "1.3.6.1.4.1.5380.1.16.2.3.0": { label: "Used memory", numeric: true, unit: "GiB", scale: 1 / 1_073_741_824 },
+  "1.3.6.1.4.1.5380.1.16.2.4.0": { label: "Memory usage", numeric: true, unit: "%" },
+  "1.3.6.1.4.1.5380.1.16.3.1.0": { label: "Total storage", numeric: true, hidden: true, unit: "GiB", scale: 1 / 1_073_741_824 },
+  "1.3.6.1.4.1.5380.1.16.3.2.0": { label: "Available storage", numeric: true, hidden: true, unit: "GiB", scale: 1 / 1_073_741_824 },
+  "1.3.6.1.4.1.5380.1.16.3.3.0": { label: "Used storage", numeric: true, hidden: true, unit: "GiB", scale: 1 / 1_073_741_824 },
+  "1.3.6.1.4.1.5380.1.16.3.4.0": { label: "Storage usage", numeric: true, hidden: true, unit: "%" },
+  "1.3.6.1.4.1.5380.1.16.4.1.0": { label: "Battery level", numeric: true, hidden: true, unit: "%" },
+  "1.3.6.1.4.1.5380.1.16.4.2.0": { label: "Battery temperature", numeric: true, hidden: true, unit: "°C", scale: 0.1 },
+  "1.3.6.1.4.1.5380.1.16.4.3.0": { label: "Battery voltage", numeric: true, hidden: true, unit: "mV" },
+  "1.3.6.1.4.1.5380.1.16.4.4.0": { label: "Battery status", numeric: false, hidden: true },
+  "1.3.6.1.4.1.5380.1.16.5.1.0": { label: "Network type", numeric: false },
+  "1.3.6.1.4.1.5380.1.16.5.2.0": { label: "Wi-Fi SSID", numeric: false },
+  "1.3.6.1.4.1.5380.1.16.5.3.0": { label: "Wi-Fi signal strength", numeric: true, unit: "dBm" },
+  "1.3.6.1.4.1.5380.1.16.5.4.0": { label: "IP address", numeric: false },
+  "1.3.6.1.4.1.5380.1.16.5.5.0": { label: "MAC address", numeric: false },
+  "1.3.6.1.4.1.5380.1.16.6.1.0": { label: "CPU cores", numeric: true, unit: "cores" },
+  "1.3.6.1.4.1.5380.1.16.6.2.0": {
+    label: "CPU usage",
+    numeric: true,
+    unit: "%",
+    unavailableValues: ["-1"],
+  },
+  "1.3.6.1.4.1.5380.1.16.6.3.0": { label: "CPU frequency", numeric: true, unit: "MHz" },
+  "1.3.6.1.4.1.5380.1.16.7.1.0": { label: "Running processes", numeric: true, hidden: true, unit: "processes" },
+  "1.3.6.1.4.1.5380.1.16.7.2.0": { label: "Device uptime", numeric: true, unit: "s", scale: 0.001 },
+  "1.3.6.1.4.1.5380.1.16.1.1.0": { label: "Legacy sample", numeric: true },
+};
+
+function snmpMetricFor(check: Pick<Check, "kind" | "target">) {
+  if (check.kind !== "snmp") return null;
+  const oid = typeof check.target.oid === "string" ? check.target.oid : "";
+  return {
+    oid,
+    ...(snmpMetricDefinitions[oid] ?? {
+      label: oid ? `SNMP OID ${oid}` : "SNMP value",
+      numeric: false,
+    }),
+  };
+}
+
+function checkDisplayName(check: Pick<Check, "kind" | "target">): string {
+  return snmpMetricFor(check)?.label ?? `${check.kind.toUpperCase()} check`;
+}
+
+function formatCheckValue(
+  check: Pick<Check, "kind" | "target"> | null,
+  value: string | null,
+  fallbackUnit: string | null,
+): string {
+  if (value === null) return "No value";
+  if (value === "") return "Empty text value";
+  const metric = check ? snmpMetricFor(check) : null;
+  if (metric?.unavailableValues?.includes(value)) return "Unavailable";
+  if (metric?.numeric) {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric)) {
+      const formatted = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
+        .format(numeric * (metric.scale ?? 1));
+      return metric.unit ? `${formatted} ${metric.unit}` : formatted;
+    }
+  }
+  const unit = metric?.unit ?? fallbackUnit;
+  const displayUnit = unit && !["SNMP value", "SNMP text", "SNMP OID"].includes(unit)
+    ? unit
+    : null;
+  return displayUnit ? `${value} ${displayUnit}` : value;
+}
+
+function numericSnmpValue(check: Pick<Check, "kind" | "target">, value: string | null): number | null {
+  const metric = snmpMetricFor(check);
+  if (!metric?.numeric || value === null || metric.unavailableValues?.includes(value)) return null;
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric * (metric.scale ?? 1) : null;
+}
+
 interface CheckRun {
   id: string;
   checkId: string;
@@ -219,6 +318,8 @@ interface ObservationHistorySample {
   result: "success" | "failure" | "unknown";
   source: "scheduled" | "manual";
   latencyMs: number | null;
+  value: string | null;
+  unit: string | null;
   detail: string | null;
 }
 
@@ -1135,7 +1236,7 @@ function DevicesPage({ canManage }: { canManage: boolean }) {
       {canManage && modalOpen && (
         <DeviceModal
           onClose={() => setModalOpen(false)}
-          onCreated={async () => {
+          onSaved={async () => {
             setModalOpen(false);
             await Promise.all([
               queryClient.invalidateQueries({ queryKey: ["devices"] }),
@@ -1184,26 +1285,34 @@ function DeviceTable({ devices }: { devices: Device[] }) {
   );
 }
 
-function DeviceModal({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
+function DeviceModal({
+  device,
+  onClose,
+  onSaved,
+}: {
+  device?: Device;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
   const dialogRef = useModalAccessibility(onClose);
   const campuses = useQuery({
     queryKey: ["campuses"],
     queryFn: () => api<{ campuses: Campus[] }>("/campuses"),
   });
-  const [campusId, setCampusId] = useState("");
-  const [name, setName] = useState("");
-  const [hostname, setHostname] = useState("");
-  const [location, setLocation] = useState("");
-  const [model, setModel] = useState("");
-  const [fixture, setFixture] = useState(false);
+  const [campusId, setCampusId] = useState(device?.campusId ?? "");
+  const [name, setName] = useState(device?.name ?? "");
+  const [hostname, setHostname] = useState(device?.hostname ?? "");
+  const [location, setLocation] = useState(device?.location ?? "");
+  const [model, setModel] = useState(device?.model ?? "");
+  const [fixture, setFixture] = useState(device?.fixture ?? false);
   const [newCampus, setNewCampus] = useState(false);
   const [campusName, setCampusName] = useState("");
   const [error, setError] = useState("");
   const queryClient = useQueryClient();
-  const create = useMutation({
+  const save = useMutation({
     mutationFn: async () => {
       let selectedCampusId = campusId;
-      if (newCampus) {
+      if (!device && newCampus) {
         const campus = await api<Campus>("/campuses", {
           method: "POST",
           body: JSON.stringify({
@@ -1214,14 +1323,22 @@ function DeviceModal({ onClose, onCreated }: { onClose: () => void; onCreated: (
         });
         selectedCampusId = campus.id;
       }
-      return await api<Device>("/devices", {
-        method: "POST",
-        body: JSON.stringify({ campusId: selectedCampusId, name, hostname, location, model, fixture }),
+      const body = JSON.stringify({
+        campusId: selectedCampusId,
+        name,
+        hostname,
+        location,
+        model,
+        fixture,
+      });
+      return await api<Device>(device ? `/devices/${device.id}` : "/devices", {
+        method: device ? "PATCH" : "POST",
+        body,
       });
     },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["campuses"] });
-      onCreated();
+      onSaved();
     },
     onError: (requestError) => setError(requestError instanceof Error ? requestError.message : "Could not save this device"),
   });
@@ -1237,33 +1354,36 @@ function DeviceModal({ onClose, onCreated }: { onClose: () => void; onCreated: (
         tabIndex={-1}
       >
         <div className="modal-heading">
-          <div><p className="eyebrow">Inventory</p><h2 id="device-modal-title">Add a device</h2></div>
+          <div><p className="eyebrow">Inventory</p><h2 id="device-modal-title">{device ? "Edit device details" : "Add a device"}</h2></div>
           <button className="icon-button" aria-label="Close dialog" onClick={onClose}><X size={18} /></button>
         </div>
-        <p className="modal-intro">Start with the equipment identity. Monitoring checks can be added next.</p>
+        <p className="modal-intro">{device
+          ? "Update the inventory details for this router. Existing monitoring checks keep their configured targets."
+          : "Start with the equipment identity. Monitoring checks can be added next."}</p>
         <form
           className="modal-form"
           onSubmit={(event) => {
             event.preventDefault();
             setError("");
-            create.mutate();
+            save.mutate();
           }}
         >
           <label htmlFor="device-name">Device name <span>Required</span></label>
-          <input id="device-name" autoFocus required maxLength={120} value={name} onChange={(event) => setName(event.target.value)} placeholder="Main library switch" />
+          <input id="device-name" name="name" autoFocus required maxLength={120} value={name} onChange={(event) => setName(event.target.value)} placeholder="Main library switch" autoComplete="off" />
           <label htmlFor="device-host">Hostname or approved address <span>Required</span></label>
-          <input id="device-host" required maxLength={253} value={hostname} onChange={(event) => setHostname(event.target.value)} placeholder="switch-01.campus.local" />
+          <input id="device-host" name="hostname" required maxLength={253} value={hostname} onChange={(event) => setHostname(event.target.value)} placeholder="switch-01.campus.local" autoComplete="off" />
           <div className="form-two-columns">
             <div>
               <label htmlFor="device-campus">Campus <span>Required</span></label>
-              {newCampus ? (
+              {newCampus && !device ? (
                 <div className="input-with-action">
-                  <input id="device-campus" required value={campusName} onChange={(event) => setCampusName(event.target.value)} placeholder="North Campus" />
+                   <input id="device-campus" name="campusName" required value={campusName} onChange={(event) => setCampusName(event.target.value)} placeholder="North Campus" autoComplete="off" />
                   <button type="button" className="icon-button" aria-label="Choose existing campus" onClick={() => setNewCampus(false)}><X size={15} /></button>
                 </div>
               ) : (
                 <select
                   id="device-campus"
+                  name="campusId"
                   required
                   value={campusId}
                   onChange={(event) => setCampusId(event.target.value)}
@@ -1273,7 +1393,7 @@ function DeviceModal({ onClose, onCreated }: { onClose: () => void; onCreated: (
                   {campuses.data?.campuses.map((campus) => <option key={campus.id} value={campus.id}>{campus.name}</option>)}
                 </select>
               )}
-              {!newCampus && (
+              {!newCampus && !device && (
                 <button className="inline-link" type="button" onClick={() => setNewCampus(true)}>
                   <Plus size={13} /> Create a campus
                 </button>
@@ -1281,21 +1401,31 @@ function DeviceModal({ onClose, onCreated }: { onClose: () => void; onCreated: (
             </div>
             <div>
               <label htmlFor="device-location">Location</label>
-              <input id="device-location" maxLength={160} value={location} onChange={(event) => setLocation(event.target.value)} placeholder="Building A · Level 2" />
+              <input id="device-location" name="location" maxLength={160} value={location} onChange={(event) => setLocation(event.target.value)} placeholder="Building A · Level 2" autoComplete="off" />
             </div>
           </div>
           <label htmlFor="device-model">Model <span>Optional</span></label>
-          <input id="device-model" maxLength={120} value={model} onChange={(event) => setModel(event.target.value)} placeholder="Model or manufacturer" />
+          <input id="device-model" name="model" maxLength={120} value={model} onChange={(event) => setModel(event.target.value)} placeholder="Model or manufacturer" autoComplete="off" />
           <label className="check-option">
-            <input type="checkbox" checked={fixture} onChange={(event) => setFixture(event.target.checked)} />
+            <input type="checkbox" name="fixture" checked={fixture} onChange={(event) => setFixture(event.target.checked)} />
             <span><strong>Fixture equipment</strong><small>Mark a controlled test target clearly in the inventory.</small></span>
           </label>
+          {campuses.isError && (
+            <div className="form-error" role="alert">
+              Could not load campuses.
+              <button type="button" className="inline-link" onClick={() => void campuses.refetch()}>Retry</button>
+            </div>
+          )}
           {error && <p className="form-error" role="alert">{error}</p>}
           <div className="modal-actions">
             <button type="button" className="secondary-button" onClick={onClose}>Cancel</button>
-            <button type="submit" className="primary-button" disabled={create.isPending || campuses.isLoading}>
-              {create.isPending ? <LoaderCircle size={16} className="spin" /> : <Plus size={16} />}
-              Save device
+            <button
+              type="submit"
+              className="primary-button"
+              disabled={save.isPending || ((!newCampus || device) && (campuses.isLoading || campuses.isError || !campusId))}
+            >
+              {save.isPending ? <LoaderCircle size={16} className="spin" /> : device ? <Check size={16} /> : <Plus size={16} />}
+              {device ? "Save changes" : "Save device"}
             </button>
           </div>
         </form>
@@ -1341,6 +1471,7 @@ function DevicePage({ canManage }: { canManage: boolean }) {
     setSearchParams(next, { replace: true });
   }, [defaultHistoryWindow, searchParams, setSearchParams]);
   const [addCheckOpen, setAddCheckOpen] = useState(false);
+  const [editDetailsOpen, setEditDetailsOpen] = useState(false);
   const [runId, setRunId] = useState("");
   const queryClient = useQueryClient();
   const overview = useQuery({
@@ -1404,7 +1535,10 @@ function DevicePage({ canManage }: { canManage: boolean }) {
     );
   }
 
-  const checkRows = checks.data?.checks ?? [];
+  const allCheckRows = checks.data?.checks ?? [];
+  const checkRows = allCheckRows.filter((check) => !snmpMetricFor(check)?.hidden);
+  const selectedCheck = checkRows.find((check) => check.id === selectedHistoryCheck) ?? null;
+  const checkById = new Map(checkRows.map((check) => [check.id, check]));
   const disabledCheckCount = checkRows.filter((check) => !check.enabled).length;
   const checkedAt = new Date();
   return (
@@ -1414,7 +1548,16 @@ function DevicePage({ canManage }: { canManage: boolean }) {
         eyebrow={device.campusName}
         title={device.name}
         description={`${device.hostname}${device.location ? ` · ${device.location}` : ""}`}
-        action={<HealthPill state={device.health} />}
+        action={
+          <div className="heading-actions">
+            <HealthPill state={device.health} />
+            {canManage && (
+              <button className="secondary-button" onClick={() => setEditDetailsOpen(true)}>
+                <Pencil size={15} /> Edit details
+              </button>
+            )}
+          </div>
+        }
       />
       <div className="device-detail-cards">
         <section className="panel device-overview-card">
@@ -1446,17 +1589,21 @@ function DevicePage({ canManage }: { canManage: boolean }) {
         ) : checkRows.length === 0 ? (
           <EmptyState
             icon={Activity}
-            title="No checks configured"
-            description={canManage
-              ? "Add a TCP, HTTP, DNS or SNMP check to start collecting actual observations."
-              : "A network administrator can configure a TCP, HTTP, DNS or SNMP check for this device."}
-            action={canManage
+            title={allCheckRows.length ? "No visible checks" : "No checks configured"}
+            description={allCheckRows.length
+              ? "All configured checks are hidden or disabled."
+              : canManage
+                ? "Add a TCP, HTTP, DNS or SNMP check to start collecting actual observations."
+                : "A network administrator can configure a TCP, HTTP, DNS or SNMP check for this device."}
+            action={!allCheckRows.length && canManage
               ? <button className="secondary-button" onClick={() => setAddCheckOpen(true)}><Plus size={15} /> Configure first check</button>
               : undefined}
           />
         ) : (
           <div className="check-list">
             {checkRows.map((check) => {
+              const metric = snmpMetricFor(check);
+              const displayValue = formatCheckValue(check, check.value, check.unit);
               const freshness = observationFreshness(
                 {
                   enabled: check.enabled,
@@ -1479,8 +1626,9 @@ function DevicePage({ canManage }: { canManage: boolean }) {
                 <article className="check-row" key={check.id}>
                   <div className={`check-kind-icon check-kind-${check.kind}`}><CheckKindIcon kind={check.kind} /></div>
                   <div className="check-main">
-                    <div className="check-title-row"><strong>{check.kind.toUpperCase()} check</strong><HealthPill state={result} /></div>
+                    <div className="check-title-row"><strong>{checkDisplayName(check)}</strong><HealthPill state={result} /></div>
                     <span className="check-target">{String(check.target.host)}{check.target.port ? `:${String(check.target.port)}` : ""}</span>
+                    {metric?.oid && <span className="check-oid">OID <span translate="no">{metric.oid}</span></span>}
                     <span className="check-meta">Every {check.intervalSeconds}s · {freshness === "stale" ? "Stale · " : ""}Last observed {timeAgo(check.lastObservedAt)}</span>
                     {check.detail && <span className="check-detail">{check.detail}</span>}
                     {run && <span className={`run-status run-${run.status}`} role="status">
@@ -1489,9 +1637,18 @@ function DevicePage({ canManage }: { canManage: boolean }) {
                       {run.latencyMs !== null ? ` · ${run.latencyMs} ms` : ""}
                     </span>}
                   </div>
-                  <div className="check-result">
-                    {check.latencyMs !== null && <strong>{check.latencyMs}<small> ms</small></strong>}
-                    <span>{check.value ? `${check.value} ${check.unit ?? ""}` : "No value"}</span>
+                  <div className={check.kind === "snmp" ? "check-result check-result-snmp" : "check-result"}>
+                    {check.kind === "snmp" ? (
+                      <>
+                        <strong className="check-value" title={displayValue}>{displayValue}</strong>
+                        {check.latencyMs !== null && <span className="check-response-time">{check.latencyMs} ms SNMP response</span>}
+                      </>
+                    ) : (
+                      <>
+                        {check.latencyMs !== null && <strong>{check.latencyMs}<small> ms</small></strong>}
+                        <span title={displayValue}>{displayValue}</span>
+                      </>
+                    )}
                   </div>
                   {canManage && (
                     <button
@@ -1524,7 +1681,11 @@ function DevicePage({ canManage }: { canManage: boolean }) {
               <option value="">All checks · availability only</option>
               {checkRows.map((check) => (
                 <option key={check.id} value={check.id}>
-                  {check.kind.toUpperCase()} · {String(check.target.host)}{check.enabled ? "" : " · currently disabled"}
+                  {checkDisplayName(check)}
+                  {check.kind === "snmp"
+                    ? ` · OID ${String(check.target.oid ?? "")}`
+                    : ` · ${String(check.target.host)}${check.target.port ? `:${String(check.target.port)}` : ""}`}
+                  {check.enabled ? "" : " · currently disabled"}
                 </option>
               ))}
             </select>
@@ -1590,10 +1751,20 @@ function DevicePage({ canManage }: { canManage: boolean }) {
           <LoadError onRetry={() => void history.refetch()} />
         ) : history.data ? (
           <>
+            {selectedCheck?.kind === "snmp" && (
+              <HistorySnmpValueChart
+                check={selectedCheck}
+                samples={history.data.samples}
+                from={historyFrom}
+                through={historyThrough}
+              />
+            )}
             <HistoryAvailabilityChart
               buckets={history.data.buckets}
               samples={history.data.samples}
               bucketSeconds={history.data.bucketSeconds}
+              checks={checkRows}
+              selectedCheck={selectedCheck}
             />
             <HistoryIncidentTrack
               incidents={history.data.incidents}
@@ -1601,7 +1772,7 @@ function DevicePage({ canManage }: { canManage: boolean }) {
               through={historyThrough}
             />
             {history.data.samplesTruncated && (
-              <p className="evidence-limit-note" role="status">Showing the most recent 1,000 observation details. The bucket chart still includes all samples in this range.</p>
+              <p className="evidence-limit-note" role="status">Showing the most recent 1,000 observation details and SNMP values. The availability buckets still include all samples in this range; narrow the time range to see older values.</p>
             )}
             {history.data.incidentsTruncated && (
               <p className="evidence-limit-note" role="status">More than 200 confirmed incident periods overlap this range. Narrow the time range or select one check.</p>
@@ -1609,7 +1780,7 @@ function DevicePage({ canManage }: { canManage: boolean }) {
             {selectedHistoryCheck ? (
               <HistoryLatencyChart buckets={history.data.buckets} />
             ) : (
-              <p className="history-time-note">Choose one check to see latency. Values from different check types are not combined.</p>
+              <p className="history-time-note">This chart combines availability only. Select one named check above to view its latency; select an SNMP metric to graph its values.</p>
             )}
             <details className="history-table-disclosure">
               <summary>View bucket totals ({history.data.buckets.length} buckets)</summary>
@@ -1635,20 +1806,28 @@ function DevicePage({ canManage }: { canManage: boolean }) {
             <details className="history-table-disclosure">
               <summary>View observation details ({history.data.samples.length}{history.data.samplesTruncated ? "+" : ""} samples)</summary>
               <div className="table-scroll history-observation-scroll">
-                <table className="analytics-table history-data-table">
-                  <thead><tr><th>TIME · UTC</th><th>CHECK</th><th>RESULT</th><th>SOURCE</th><th>LATENCY</th><th>DETAIL</th></tr></thead>
+                <table className="analytics-table history-data-table history-observation-table">
+                  <thead><tr><th>TIME · UTC</th><th>CHECK / OID</th><th>RESULT</th><th>SOURCE</th><th>VALUE</th><th>LATENCY</th><th>DETAIL</th></tr></thead>
                   <tbody>
                     {history.data.samples.map((sample) => (
                       <tr key={`${sample.checkId}:${sample.observedAt}`}>
                         <td>{formatUtcTime(sample.observedAt)}</td>
-                        <td>{sample.checkKind.toUpperCase()}</td>
+                        <td>
+                          {checkById.has(sample.checkId)
+                            ? checkDisplayName(checkById.get(sample.checkId)!)
+                            : `${sample.checkKind.toUpperCase()} check`}
+                          {checkById.get(sample.checkId)?.kind === "snmp" && (
+                            <small className="history-oid-label">OID <span translate="no">{String(checkById.get(sample.checkId)?.target.oid ?? "")}</span></small>
+                          )}
+                        </td>
                         <td><span className={`history-result-label history-result-${sample.result}`}>{sample.result}</span></td>
                         <td>{sample.source}</td>
+                        <td>{formatCheckValue(checkById.get(sample.checkId) ?? null, sample.value, sample.unit)}</td>
                         <td>{sample.latencyMs === null ? "—" : `${sample.latencyMs} ms`}</td>
                         <td>{sample.detail ?? "—"}</td>
                       </tr>
                     ))}
-                    {!history.data.samples.length && <tr><td colSpan={6}>No observation details were recorded in this range.</td></tr>}
+                    {!history.data.samples.length && <tr><td colSpan={7}>No observation details were recorded in this range.</td></tr>}
                   </tbody>
                 </table>
               </div>
@@ -1663,7 +1842,175 @@ function DevicePage({ canManage }: { canManage: boolean }) {
           queryClient.invalidateQueries({ queryKey: ["overview"] }),
         ]);
       }} />}
+      {canManage && editDetailsOpen && (
+        <DeviceModal
+          device={device}
+          onClose={() => setEditDetailsOpen(false)}
+          onSaved={async () => {
+            setEditDetailsOpen(false);
+            await Promise.all([
+              queryClient.invalidateQueries({ queryKey: ["overview"] }),
+              queryClient.invalidateQueries({ queryKey: ["devices"] }),
+            ]);
+          }}
+        />
+      )}
     </>
+  );
+}
+
+function HistorySnmpValueChart({
+  check,
+  samples,
+  from,
+  through,
+}: {
+  check: Check;
+  samples: ObservationHistorySample[];
+  from: string;
+  through: string;
+}) {
+  const metric = snmpMetricFor(check);
+  if (!metric) return null;
+  if (!metric.numeric) {
+    return (
+      <div className="history-chart-block">
+        <div className="history-chart-title">
+          <strong>{metric.label} · non-numeric value</strong>
+          <span>This value is not configured as a numeric metric. See its time-stamped readings in observation details.</span>
+        </div>
+      </div>
+    );
+  }
+
+  const start = Date.parse(from);
+  const end = Date.parse(through);
+  const duration = Math.max(1, end - start);
+  const width = 840;
+  const height = 188;
+  const left = 58;
+  const right = 18;
+  const top = 16;
+  const bottom = 34;
+  const plotWidth = width - left - right;
+  const plotHeight = height - top - bottom;
+  const observed = samples.map((sample) => ({
+    sample,
+    time: Date.parse(sample.observedAt),
+    value: sample.result === "success" ? numericSnmpValue(check, sample.value) : null,
+  })).filter(({ time }) => time >= start && time <= end);
+  const values = observed.flatMap(({ value }) => value === null ? [] : [value]);
+  if (!values.length) {
+    return (
+      <div className="history-chart-block">
+        <div className="history-chart-title">
+          <strong>{metric.label}{metric.unit ? ` (${metric.unit})` : ""}</strong>
+          <span>No numeric readings were recorded in this time range.</span>
+        </div>
+      </div>
+    );
+  }
+
+  const minValue = Math.min(...values);
+  const maxValue = Math.max(...values);
+  const padding = maxValue === minValue
+    ? Math.max(Math.abs(maxValue) * 0.05, 1)
+    : (maxValue - minValue) * 0.12;
+  const axisMin = minValue - padding;
+  const axisMax = maxValue + padding;
+  const xAt = (time: number) => left + ((time - start) / duration) * plotWidth;
+  const yAt = (value: number) => top + plotHeight - ((value - axisMin) / (axisMax - axisMin)) * plotHeight;
+  const segments: Array<Array<{ sample: ObservationHistorySample; time: number; value: number }>> = [];
+  let segment: Array<{ sample: ObservationHistorySample; time: number; value: number }> = [];
+  let previousTime: number | null = null;
+  for (const point of observed) {
+    if (point.value === null) {
+      if (segment.length) segments.push(segment);
+      segment = [];
+      previousTime = null;
+      continue;
+    }
+    if (
+      previousTime !== null &&
+      point.time - previousTime > check.intervalSeconds * 3_000
+    ) {
+      if (segment.length) segments.push(segment);
+      segment = [];
+    }
+    segment.push({ sample: point.sample, time: point.time, value: point.value });
+    previousTime = point.time;
+  }
+  if (segment.length) segments.push(segment);
+
+  const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+  const formattedMetric = (value: number) =>
+    `${numberFormat.format(value)}${metric.unit ? ` ${metric.unit}` : ""}`;
+  const title = `${metric.label}${metric.unit ? ` (${metric.unit})` : ""} over time`;
+  const chartDescription =
+    `${title}; ${values.length} readings from ${formattedMetric(minValue)} to ${formattedMetric(maxValue)} in the selected time range.`;
+
+  return (
+    <div className="history-chart-block">
+      <div className="history-chart-title">
+        <strong>{metric.label}{metric.unit ? ` (${metric.unit})` : ""}</strong>
+        <span>SNMP values for OID <code translate="no">{metric.oid}</code></span>
+      </div>
+      <svg
+        className="history-chart history-value-chart"
+        viewBox={`0 0 ${width} ${height}`}
+        role="img"
+        aria-label={chartDescription}
+      >
+        <title>{title}</title>
+        <desc>{chartDescription} Exact readings and timestamps are listed in observation details.</desc>
+        {[0, 0.5, 1].map((fraction) => {
+          const value = axisMax - (axisMax - axisMin) * fraction;
+          const y = top + plotHeight * fraction;
+          return (
+            <g key={fraction}>
+              <line x1={left} x2={left + plotWidth} y1={y} y2={y} className="chart-gridline" />
+              <text x={left - 8} y={y + 4} textAnchor="end" className="chart-axis-label">
+                {numberFormat.format(value)}
+              </text>
+            </g>
+          );
+        })}
+        {segments.map((points, index) => points.length > 1 ? (
+          <path
+            key={`value-line-${index}`}
+            d={points.map((point, pointIndex) =>
+              `${pointIndex === 0 ? "M" : "L"}${xAt(point.time).toFixed(1)},${yAt(point.value).toFixed(1)}`,
+            ).join(" ")}
+            className="history-value-line"
+          />
+        ) : null)}
+        {segments.flatMap((points) => points.map((point) => {
+          const label = [
+            formatUtcTime(point.sample.observedAt),
+            metric.label,
+            formattedMetric(point.value),
+            point.sample.latencyMs === null ? null : `${point.sample.latencyMs} ms response`,
+          ].filter(Boolean).join(" · ");
+          return (
+            <circle
+              key={`${point.sample.checkId}:${point.sample.observedAt}`}
+              cx={xAt(point.time)}
+              cy={yAt(point.value)}
+              r="3"
+              className="history-value-point"
+            >
+              <title>{label}</title>
+            </circle>
+          );
+        }))}
+        <text x={left} y={height - 8} className="chart-axis-label">{formatUtcTime(from)}</text>
+        <text x={left + plotWidth} y={height - 8} textAnchor="end" className="chart-axis-label">{formatUtcTime(through)}</text>
+      </svg>
+      <div className="history-chart-legend">
+        <span><i className="legend-value" /> {metric.label}{metric.unit ? ` (${metric.unit})` : ""}</span>
+        <span>Exact readings and timestamps are listed in observation details below</span>
+      </div>
+    </div>
   );
 }
 
@@ -1671,10 +2018,14 @@ function HistoryAvailabilityChart({
   buckets,
   samples,
   bucketSeconds,
+  checks,
+  selectedCheck,
 }: {
   buckets: ObservationHistoryBucket[];
   samples: ObservationHistorySample[];
   bucketSeconds: number;
+  checks: Check[];
+  selectedCheck: Check | null;
 }) {
   if (!buckets.length) {
     return <div className="history-chart-empty">No observations were recorded in this range.</div>;
@@ -1688,12 +2039,21 @@ function HistoryAvailabilityChart({
   const barWidth = Math.max(1.5, Math.min(13, step * 0.62));
   const chartStart = Date.parse(buckets[0]!.bucketStart);
   const chartDuration = buckets.length * bucketSeconds * 1_000;
+  const checksById = new Map(checks.map((check) => [check.id, check]));
+  const chartTitle = selectedCheck
+    ? `${checkDisplayName(selectedCheck)} availability`
+    : "Availability across all checks";
 
   return (
     <div className="history-chart-block">
-      <div className="history-chart-title"><strong>Availability samples</strong><span>Empty buckets have no samples; check schedules and enabled state are not inferred.</span></div>
-      <svg className="history-chart" viewBox={`0 0 ${width} 150`} role="img" aria-label="Availability history with success, failure, unknown, and collection gap buckets">
-        <title>Recorded observation results over time</title>
+      <div className="history-chart-title">
+        <strong>{chartTitle}</strong>
+        <span>{selectedCheck
+          ? `Pass/fail results for ${checkDisplayName(selectedCheck)}; empty buckets have no observations.`
+          : "Combined pass/fail results only. Select one named SNMP metric above to graph its returned values."}</span>
+      </div>
+      <svg className="history-chart" viewBox={`0 0 ${width} 150`} role="img" aria-label={`${chartTitle} with success, failure, unknown, and collection gap buckets`}>
+        <title>{chartTitle}</title>
         {[0, 0.5, 1].map((fraction) => (
           <line key={fraction} x1={plotX} x2={plotX + plotWidth} y1={plotY + plotHeight * fraction} y2={plotY + plotHeight * fraction} className="chart-gridline" />
         ))}
@@ -1730,9 +2090,11 @@ function HistoryAvailabilityChart({
             : sample.result === "failure"
               ? plotY + 10
               : plotY + 16;
+          const check = checksById.get(sample.checkId);
           const detail = [
             formatUtcTime(sample.observedAt),
-            `${sample.checkKind.toUpperCase()} ${sample.result}`,
+            `${check ? checkDisplayName(check) : sample.checkKind.toUpperCase()} ${sample.result}`,
+            sample.value === null ? null : formatCheckValue(check ?? null, sample.value, sample.unit),
             sample.latencyMs === null ? null : `${sample.latencyMs} ms`,
             sample.detail,
             sample.source,
@@ -2912,13 +3274,13 @@ function AddCheckModal({ device, onClose, onCreated }: { device: Device; onClose
         tabIndex={-1}
       >
         <div className="modal-heading"><div><p className="eyebrow">Monitoring</p><h2 id="check-modal-title">Configure a check</h2></div><button className="icon-button" aria-label="Close dialog" onClick={onClose}><X size={18} /></button></div>
-        <p className="modal-intro">Targets must match the approved probe host and port lists.</p>
+        <p className="modal-intro">The monitoring worker connects to this target. Use a host you trust.</p>
         <form className="modal-form" onSubmit={(event) => { event.preventDefault(); setError(""); createCheck.mutate(); }}>
           <label htmlFor="check-kind">Check type</label>
           <select id="check-kind" value={kind} onChange={(event) => changeKind(event.target.value as Check["kind"])}>
             <option value="tcp">TCP reachability</option><option value="http">HTTP response</option><option value="dns">DNS resolution</option><option value="snmp">SNMPv2c value</option>
           </select>
-          <label htmlFor="check-host">{kind === "dns" ? "Hostname to resolve" : kind === "http" ? "Approved hostname or URL" : "Approved host"}</label>
+          <label htmlFor="check-host">{kind === "dns" ? "Hostname to resolve" : kind === "http" ? "Host or URL" : "Hostname or IP"}</label>
           <input id="check-host" required maxLength={253} value={host} onChange={(event) => setHost(event.target.value)} />
           {kind !== "dns" && (
             <div className="form-two-columns">
@@ -3473,7 +3835,6 @@ function EvidenceReviewPanel({
   filtersValid: boolean;
 }) {
   const [searchParams, setSearchParams] = useSearchParams();
-  const queryClient = useQueryClient();
   const viewParam = searchParams.get("view");
   const view: CorrelationQueue["view"] =
     viewParam === "linked" || viewParam === "incidents" ? viewParam : "review";
@@ -3502,31 +3863,6 @@ function EvidenceReviewPanel({
     queryFn: () => api<{ incident: Incident }>(`/incidents/${incidentId}`),
     enabled: Boolean(incidentId),
     retry: false,
-  });
-  const refreshEvidence = async () => {
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["evidence-correlation"] }),
-      queryClient.invalidateQueries({ queryKey: ["problem-report-evidence"] }),
-      queryClient.invalidateQueries({ queryKey: ["problem-reports"] }),
-    ]);
-  };
-  const link = useMutation({
-    mutationFn: ({ reportId, incidentId }: { reportId: string; incidentId: string }) =>
-      api(`/problem-reports/${reportId}/incidents`, {
-        method: "POST",
-        body: JSON.stringify({ incidentId }),
-      }),
-    onSuccess: refreshEvidence,
-  });
-  const dismiss = useMutation({
-    mutationFn: ({ reportId, incidentId }: { reportId: string; incidentId: string }) =>
-      api(`/problem-reports/${reportId}/incidents/${incidentId}/dismiss`, { method: "POST" }),
-    onSuccess: refreshEvidence,
-  });
-  const unlink = useMutation({
-    mutationFn: ({ reportId, incidentId }: { reportId: string; incidentId: string }) =>
-      api(`/problem-reports/${reportId}/incidents/${incidentId}`, { method: "DELETE" }),
-    onSuccess: refreshEvidence,
   });
   const updateUrl = (updates: Record<string, string | null>) => {
     const next = new URLSearchParams(searchParams);
@@ -3620,31 +3956,7 @@ function EvidenceReviewPanel({
                   </div>
                   <button className="secondary-button" onClick={() => selectReport(report.id)}>Review timeline <ArrowRight size={13} /></button>
                 </div>
-                {view === "review" ? (
-                  report.suggestions.length ? (
-                    <ul className="evidence-suggestion-list">
-                      {report.suggestions.map(({ incident, reason }) => (
-                        <li key={incident.id}>
-                          <div>
-                            <strong>{incident.deviceName} · {incident.checkKind.toUpperCase()} · {incident.status}</strong>
-                            <small>{reason}</small>
-                            <small>Incident opened {formatUtcTime(incident.openedAt)}</small>
-                          </div>
-                          <div className="report-evidence-actions">
-                            <button className="secondary-button" onClick={() => link.mutate({ reportId: report.id, incidentId: incident.id })} disabled={link.isPending}>Link</button>
-                            <button className="text-button" onClick={() => dismiss.mutate({ reportId: report.id, incidentId: incident.id })} disabled={dismiss.isPending}>Dismiss</button>
-                          </div>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="evidence-no-match">
-                      {report.startedAt
-                       ? "No active suggestion remains. Previously dismissed matches are kept hidden; a lack of visible evidence does not mean the report is incorrect."
-                        : "No problem occurrence time was recorded, so submission time is not used to suggest a match."}
-                    </p>
-                  )
-                ) : (
+                {view === "linked" && (
                   <div className="evidence-confirmed-links">
                     <span>Staff-linked evidence · not confirmation of root cause</span>
                     {report.linkedIncidents.map((incident) => (
@@ -3668,7 +3980,6 @@ function EvidenceReviewPanel({
           <p className="evidence-limit-note" role="status">Showing the first 200 reports/incidents and up to 500 candidate incidents. Narrow the date range or select a campus/device to see a smaller set.</p>
         )}
         <p className="evidence-footnote"><ShieldCheck size={14} /> A staff link records an association for review; it does not prove the incident caused the reported problem.</p>
-        {(link.isError || dismiss.isError || unlink.isError) && <p className="form-error" role="alert">{(link.error ?? dismiss.error ?? unlink.error)?.message}</p>}
       </section>
 
       {incidentId && (
@@ -3770,40 +4081,6 @@ function EvidenceReviewPanel({
                   <EvidenceTimeline evidence={detailData} />
                 </>
               )}
-              {detailData.truncated && <p className="evidence-limit-note" role="status">More than 200 overlapping incidents were found. Narrow the campus/device review or inspect the full incident list before concluding there are no other matches.</p>}
-              <div className="evidence-detail-records">
-                <h3>Related monitoring incidents</h3>
-                {detailData.incidents.length ? (
-                  <ul className="evidence-suggestion-list">
-                    {detailData.incidents.map(({ incident, linked, dismissed, suggestion }) => (
-                      <li key={incident.id}>
-                        <div>
-                          <NavLink to={`/incidents/${incident.id}`}><strong>{incident.deviceName} · {incident.checkKind.toUpperCase()} · {incident.status}</strong></NavLink>
-                          <small>Opened {formatUtcTime(incident.openedAt)}{incident.recoveredAt ? ` · recovered ${formatUtcTime(incident.recoveredAt)}` : incident.resolvedAt ? ` · resolved ${formatUtcTime(incident.resolvedAt)}` : " · ongoing"}</small>
-                          {suggestion && <small>{suggestion.reason}</small>}
-                          {linked && <small className="evidence-confirmed-label">Staff-linked for evidence review · not root-cause proof</small>}
-                          {dismissed && <small className="evidence-dismissed-label">Suggestion dismissed by staff</small>}
-                        </div>
-                        <div className="report-evidence-actions">
-                          {linked ? (
-                            <button className="text-button" onClick={() => unlink.mutate({ reportId: detailData.report.id, incidentId: incident.id })} disabled={unlink.isPending}>Remove link</button>
-                          ) : dismissed ? (
-                            <span className="evidence-dismissed-label">Dismissed</span>
-                          ) : (
-                            <>
-                              <button className="secondary-button" onClick={() => link.mutate({ reportId: detailData.report.id, incidentId: incident.id })} disabled={link.isPending}>Link incident</button>
-                              <button className="text-button" onClick={() => dismiss.mutate({ reportId: detailData.report.id, incidentId: incident.id })} disabled={dismiss.isPending}>Dismiss</button>
-                            </>
-                          )}
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <div className="timeline-empty">No active incident suggestion remains in this time window. Previously dismissed matches are kept hidden; a lack of recorded evidence does not invalidate the report.</div>
-                )}
-                {(link.isError || dismiss.isError || unlink.isError) && <p className="form-error" role="alert">{(link.error ?? dismiss.error ?? unlink.error)?.message}</p>}
-              </div>
               <p className="evidence-footnote"><ShieldCheck size={14} /> Missing observations are shown as gaps; they are not reported as healthy or zero latency.</p>
             </>
           )}

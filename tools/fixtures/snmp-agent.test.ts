@@ -38,8 +38,6 @@ describe("local SNMP demo fixture", () => {
     const fixture = await startSnmpFixture({ port: 0, intervalMs: 1_000 });
     fixtures.push(fixture);
     const policy: ProbePolicy = {
-      allowedHosts: ["127.0.0.1"],
-      allowedPorts: [fixture.port],
       timeoutMs: 1_000,
     };
 
